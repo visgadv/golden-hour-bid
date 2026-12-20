@@ -1,0 +1,290 @@
+"""Proposal Studio & Past Performance Vault — Win Themes, Section Drafting, and Watermarked PDF Export."""
+
+from __future__ import annotations
+
+import json
+
+import streamlit as st
+
+from core import db
+from core.ics_export import build_opportunity_ics
+from core.proposal_engine import (
+    build_capability_pdf_bytes,
+    generate_section_draft,
+    generate_win_themes,
+    rank_past_performance,
+)
+from core.ui_helpers import (
+    active_workspace_id,
+    cached_company_profile,
+    cached_past_performance,
+    card_header,
+    clear_data_cache,
+    fmt_currency_m,
+    guard_writable,
+    is_read_only_demo,
+    opportunity_selector,
+)
+
+ws_id = active_workspace_id()
+company = cached_company_profile(ws_id)
+opp = opportunity_selector("studio", label="Select opportunity for proposal drafting")
+if opp is None:
+    st.stop()
+
+opp_id = int(opp["id"])
+pp_df = cached_past_performance(ws_id)
+ranked_pp = rank_past_performance(pp_df, opp)
+compliance_df = db.load_compliance_df(opp_id)
+
+studio_view = st.segmented_control(
+    "Studio workspace",
+    ["Proposal & Sources Sought Drafter", "Past Performance & CPARS Vault"],
+    default="Proposal & Sources Sought Drafter",
+    selection_mode="single",
+    key="studio_view_mode",
+    label_visibility="collapsed",
+)
+
+# ==============================================================================
+# VIEW 1: Compliance-Linked Section Drafter & Watermarked PDF Exporter
+# ==============================================================================
+if studio_view == "Proposal & Sources Sought Drafter":
+    existing_drafts = db.load_proposal_drafts(opp_id)
+    draft_map = {d["section_name"]: d for d in existing_drafts}
+
+    section_choices = [
+        "Sources Sought / RFI Capability Response",
+        "Vol I — Technical Approach Executive Summary",
+        "Vol I — Management & Transition Plan",
+        "Vol II — Past Performance Narrative",
+    ]
+    for name in draft_map:
+        if name not in section_choices:
+            section_choices.append(name)
+
+    col_left, col_right = st.columns([3, 2])
+    with col_left:
+        with st.container(border=True):
+            card_header(
+                "Compliance-linked section drafter",
+                "PDFs strip decorative chrome, stamp workspace & solicitation IDs, and watermark unapproved drafts.",
+            )
+            c1, c2 = st.columns([2, 1], vertical_alignment="bottom")
+            section_name = c1.selectbox("Document / volume section", section_choices, key=f"studio_sec_{opp_id}")
+            status_opts = ["Outline", "Pink Team", "Red Team", "Gold Team", "Final Ready"]
+            saved_draft = draft_map.get(section_name)
+            default_status = saved_draft["status"] if saved_draft and saved_draft["status"] in status_opts else "Pink Team"
+            draft_status = c2.selectbox("Review stage", status_opts, index=status_opts.index(default_status), key=f"studio_stat_{opp_id}")
+
+            is_final = draft_status == "Final Ready"
+            with st.container(horizontal=True):
+                st.badge(
+                    "Approved PDF (No watermark)" if is_final else f"Unapproved PDF (DRAFT — {draft_status.upper()} watermark)",
+                    icon=":material/verified:" if is_final else ":material/warning:",
+                    color="green" if is_final else "orange",
+                )
+                st.badge(f"Workspace: {ws_id}", color="blue")
+                st.badge(f"Solicitation: {opp['notice_id']}", color="gray")
+
+            auto_themes = generate_win_themes(company, opp, ranked_pp)
+            if saved_draft:
+                try:
+                    initial_themes = json.loads(saved_draft["win_themes"])
+                except (json.JSONDecodeError, TypeError):
+                    initial_themes = auto_themes
+                initial_md = saved_draft["draft_markdown"]
+            else:
+                initial_themes = auto_themes
+                initial_md = generate_section_draft(section_name, company, opp, ranked_pp, compliance_df, initial_themes)
+
+            editor_key = f"draft_text_{ws_id}_{opp_id}_{section_name}"
+            themes_key = f"themes_text_{ws_id}_{opp_id}_{section_name}"
+            if editor_key not in st.session_state:
+                st.session_state[editor_key] = initial_md
+            if themes_key not in st.session_state:
+                st.session_state[themes_key] = "\n".join(initial_themes)
+
+            with st.container(horizontal=True):
+                if st.button("Regenerate from vault & matrix", icon=":material/auto_awesome:", type="secondary", key=f"regen_{opp_id}"):
+                    fresh_themes = generate_win_themes(company, opp, ranked_pp)
+                    st.session_state[themes_key] = "\n".join(fresh_themes)
+                    st.session_state[editor_key] = generate_section_draft(
+                        section_name, company, opp, ranked_pp, compliance_df, fresh_themes
+                    )
+                    st.toast("Draft refreshed with latest past performance & compliance citations.")
+                    st.rerun()
+
+            themes_text = st.text_area(
+                "Win themes (one Feature -> Benefit -> Proof theme per line)",
+                key=themes_key,
+                height=105,
+            )
+            draft_text = st.text_area(
+                "Proposal narrative (Markdown)",
+                key=editor_key,
+                height=320,
+            )
+
+            themes_list = [t.strip() for t in themes_text.splitlines() if t.strip()]
+            pdf_bytes = build_capability_pdf_bytes(
+                company,
+                opp,
+                ranked_pp,
+                draft_text,
+                workspace_id=ws_id,
+                draft_status=draft_status,
+            )
+            ics_bytes = build_opportunity_ics([opp], workspace_id=ws_id)
+
+            with st.container(horizontal=True):
+                if st.button(
+                    "Save draft",
+                    type="primary",
+                    icon=":material/save:",
+                    key=f"save_draft_{opp_id}",
+                    disabled=is_read_only_demo(),
+                ):
+                    if guard_writable("Saving proposal draft"):
+                        db.save_proposal_draft(opp_id, section_name, themes_list, draft_text, draft_status)
+                        st.toast(f"Saved '{section_name}' ({draft_status}).")
+                st.download_button(
+                    "Download Capability PDF",
+                    data=pdf_bytes,
+                    file_name=f"{opp['notice_id']}_{'FINAL' if is_final else 'DRAFT'}_Brief.pdf",
+                    mime="application/pdf",
+                    icon=":material/download:",
+                    key=f"dl_pdf_{opp_id}",
+                )
+                st.download_button(
+                    "Deadline .ics (48h/24h)",
+                    data=ics_bytes,
+                    file_name=f"{opp['notice_id']}_deadline.ics",
+                    mime="text/calendar",
+                    icon=":material/schedule:",
+                    key=f"dl_ics_{opp_id}",
+                )
+                st.download_button(
+                    "Export Markdown",
+                    data=draft_text.encode("utf-8"),
+                    file_name=f"{opp['notice_id']}_draft.md",
+                    mime="text/markdown",
+                    icon=":material/description:",
+                    key=f"dl_md_{opp_id}",
+                )
+
+    with col_right:
+        with st.container(border=True):
+            card_header(
+                "Top matched past performance",
+                "Auto-ranked citations from your CPARS vault for this solicitation.",
+                badge_text="Proof Bank",
+            )
+            if ranked_pp.empty:
+                st.info("Add past performance citations in the Vault tab.", title="No citations")
+            else:
+                for _, row in ranked_pp.head(3).iterrows():
+                    with st.container(border=True):
+                        st.markdown(
+                            f"**{row['project_title']}**  \n"
+                            f"`{row['contract_number']}` · {row['agency']} · {fmt_currency_m(float(row['contract_value']))}"
+                        )
+                        with st.container(horizontal=True):
+                            st.badge(f"{row['relevance_score']:.0f}% match", color="orange")
+                            st.badge(f"CPARS: {row['cpars_rating']}", color="green")
+                            st.badge(row["role"], color="blue")
+                        st.caption(f"{row['match_basis']} — {row['quantified_outcomes']}")
+
+        with st.container(border=True):
+            card_header("Live preview", "Formatted Markdown rendering")
+            st.markdown(draft_text)
+
+# ==============================================================================
+# VIEW 2: Past Performance & CPARS Vault
+# ==============================================================================
+else:
+    with st.container(border=True):
+        controls = card_header(
+            "Reusable Past Performance & CPARS Vault",
+            "Centralize quantified federal delivery outcomes so every bid automatically surfaces its strongest proof points.",
+        )
+
+        @st.dialog("Add Past Performance citation", width="medium")
+        def add_pp_dialog() -> None:
+            with st.form("add_pp_form"):
+                c1, c2 = st.columns(2)
+                cnum = c1.text_input("Contract / task order number", placeholder="36C10B24F0301")
+                agency = c2.text_input("Agency", value="Department of Veterans Affairs")
+                title = st.text_input("Project title", placeholder="Enterprise Cloud Security & DevSecOps Support")
+                c3, c4, c5 = st.columns(3)
+                role = c3.selectbox("Role", ["Prime", "Subcontractor", "JV Managing Member"])
+                naics = c4.text_input("NAICS", value=company.get("primary_naics", "541512"))
+                val_m = c5.number_input("Value ($M)", min_value=0.1, max_value=500.0, value=9.5, step=0.5)
+                c6, c7 = st.columns(2)
+                pop = c6.text_input("Period of performance", value="Jan 2023 – Dec 2026")
+                cpars = c7.selectbox("CPARS rating", ["Exceptional", "Very Good", "Satisfactory"])
+                tags = st.text_input("Capability tags (comma-separated)", placeholder="Zero-Trust, FedRAMP High, DevSecOps, AI")
+                outcomes = st.text_area("Quantified outcomes & metrics", height=85, placeholder="Cut ATO time by 44%; 99.98% uptime...")
+                ref = st.text_input("COR / reference contact", placeholder="Name, Title (email@agency.gov)")
+                if st.form_submit_button("Save citation to vault", type="primary", width="stretch"):
+                    if not guard_writable("Adding past performance"):
+                        return
+                    if not cnum.strip() or not title.strip():
+                        st.error("Contract number and project title are required.")
+                    else:
+                        db.add_past_performance(
+                            {
+                                "contract_number": cnum.strip(),
+                                "project_title": title.strip(),
+                                "agency": agency.strip(),
+                                "role": role,
+                                "naics": naics.strip(),
+                                "contract_value": val_m * 1e6,
+                                "period_of_performance": pop.strip(),
+                                "cpars_rating": cpars,
+                                "capabilities_tags": tags.strip(),
+                                "quantified_outcomes": outcomes.strip(),
+                                "reference_contact": ref.strip(),
+                            },
+                            workspace_id=ws_id,
+                        )
+                        clear_data_cache()
+                        st.toast("Past performance citation added.")
+                        st.rerun()
+
+        if controls.button("Add citation", icon=":material/add:", type="primary", key="open_add_pp", disabled=is_read_only_demo()):
+            add_pp_dialog()
+
+        if ranked_pp.empty:
+            st.info("No past performance citations in this workspace yet.", title="Empty CPARS vault")
+        else:
+            show_pp = ranked_pp.copy()
+            show_pp["value_m"] = (show_pp["contract_value"] / 1e6).round(1)
+            st.dataframe(
+                show_pp[
+                    [
+                        "contract_number",
+                        "project_title",
+                        "agency",
+                        "role",
+                        "naics",
+                        "value_m",
+                        "cpars_rating",
+                        "relevance_score",
+                        "quantified_outcomes",
+                    ]
+                ],
+                column_config={
+                    "contract_number": st.column_config.TextColumn("Contract #", pinned=True),
+                    "project_title": st.column_config.TextColumn("Project", width="medium"),
+                    "agency": "Agency",
+                    "role": "Role",
+                    "naics": "NAICS",
+                    "value_m": st.column_config.NumberColumn("Value ($M)", format="$%.1fM"),
+                    "cpars_rating": "CPARS",
+                    "relevance_score": st.column_config.ProgressColumn("Match to current opp", min_value=0, max_value=100, format="%.0f%%"),
+                    "quantified_outcomes": st.column_config.TextColumn("Quantified proof", width="large"),
+                },
+                hide_index=True,
+                alt="Past performance citations vault ranked by relevance to the active opportunity",
+            )

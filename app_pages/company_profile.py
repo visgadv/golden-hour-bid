@@ -1,0 +1,307 @@
+"""Company Profile, Visk Avatar Upload, Shareable Demo Mode, SQLite WAL Diagnostics, and Live APIs."""
+
+from __future__ import annotations
+
+import os
+
+import streamlit as st
+
+from core import auth, db, govcon_apis
+from core.rfp_shredder import MAX_PDF_PAGES, MAX_UPLOAD_MB
+from core.scoring import calculate_wrap_multiplier
+from core.ui_helpers import (
+    active_workspace_id,
+    cached_company_profile,
+    card_header,
+    clear_data_cache,
+    guard_writable,
+    is_read_only_demo,
+)
+from core.visk_assets import (
+    resolve_visk_avatar_file,
+    save_validated_visk_avatar,
+)
+
+ws_id = active_workspace_id()
+company = cached_company_profile(ws_id)
+diag = db.get_db_diagnostics()
+
+st.caption(
+    f"Active workspace: `{ws_id}` · Configure GovCon identity, Visk mascot asset, shareable Demo Mode, "
+    "deployment guardrails, and live federal API connectors."
+)
+
+col_profile, col_ops = st.columns([3, 2])
+
+# ==============================================================================
+# LEFT: Corporate Profile + Visk Avatar Uploader
+# ==============================================================================
+with col_profile:
+    with st.container(border=True):
+        card_header("Corporate GovCon identity & indirect rates", f"Saved to persistent SQLite workspace `{ws_id}`")
+        with st.form(f"company_profile_form_{ws_id}"):
+            c1, c2, c3 = st.columns([2, 1, 1])
+            company_name = c1.text_input("Legal business name", value=company.get("company_name", ""))
+            uei = c2.text_input("SAM.gov UEI", value=company.get("uei", ""))
+            cage_code = c3.text_input("CAGE code", value=company.get("cage_code", ""))
+
+            c4, c5, c6 = st.columns([1, 2, 1])
+            primary_naics = c4.text_input("Primary NAICS", value=company.get("primary_naics", ""))
+            secondary_naics = c5.text_input("Secondary NAICS (comma-separated)", value=company.get("secondary_naics", ""))
+            location = c6.text_input("HQ location", value=company.get("location", ""))
+
+            c7, c8 = st.columns([2, 1])
+            certifications = c7.text_input(
+                "Socioeconomic certifications (comma-separated)",
+                value=company.get("certifications", ""),
+                help="Examples: SDVOSB, 8(a), HUBZone, WOSB, Small Business (SDB)",
+            )
+            clr_opts = ["None", "Public Trust", "Secret", "Top Secret", "Top Secret / SCI"]
+            cur_clr = company.get("clearance_level", "Secret")
+            clearance_level = c8.selectbox(
+                "Facility clearance (FCL)",
+                clr_opts,
+                index=clr_opts.index(cur_clr) if cur_clr in clr_opts else 2,
+            )
+
+            gsa_schedules = st.text_input("Contract vehicles & schedules", value=company.get("gsa_schedules", ""))
+            capabilities_summary = st.text_area("Core capabilities summary", value=company.get("capabilities_summary", ""), height=90)
+            differentiators = st.text_area("Key differentiators & certifications", value=company.get("differentiators", ""), height=85)
+
+            st.markdown("**Default GovCon indirect wrap rates**")
+            r1, r2, r3, r4 = st.columns(4)
+            fringe_pct = r1.number_input("Fringe (%)", 0.0, 80.0, float(company.get("fringe_rate", 0.31)) * 100.0, 0.5)
+            oh_pct = r2.number_input("Overhead (%)", 0.0, 120.0, float(company.get("overhead_rate", 0.40)) * 100.0, 0.5)
+            ga_pct = r3.number_input("G&A (%)", 0.0, 40.0, float(company.get("ga_rate", 0.13)) * 100.0, 0.5)
+            fee_pct = r4.number_input("Target Fee (%)", 0.0, 20.0, float(company.get("target_fee", 0.08)) * 100.0, 0.5)
+
+            wrap = calculate_wrap_multiplier(fringe_pct / 100.0, oh_pct / 100.0, ga_pct / 100.0, fee_pct / 100.0)
+            st.caption(f"Compounding fully burdened wrap multiplier: **{wrap:.3f}x**")
+
+            if st.form_submit_button(
+                "Save company profile",
+                type="primary",
+                icon=":material/save:",
+                width="stretch",
+                disabled=is_read_only_demo(),
+            ):
+                if guard_writable("Saving company profile"):
+                    db.update_company_profile(
+                        {
+                            "company_name": company_name.strip(),
+                            "uei": uei.strip(),
+                            "cage_code": cage_code.strip(),
+                            "primary_naics": primary_naics.strip(),
+                            "secondary_naics": secondary_naics.strip(),
+                            "certifications": certifications.strip(),
+                            "clearance_level": clearance_level,
+                            "gsa_schedules": gsa_schedules.strip(),
+                            "capabilities_summary": capabilities_summary.strip(),
+                            "differentiators": differentiators.strip(),
+                            "fringe_rate": fringe_pct / 100.0,
+                            "overhead_rate": oh_pct / 100.0,
+                            "ga_rate": ga_pct / 100.0,
+                            "target_fee": fee_pct / 100.0,
+                            "location": location.strip(),
+                        },
+                        workspace_id=ws_id,
+                    )
+                    clear_data_cache()
+                    st.success("Company profile updated across all Golden Hour Bid modules.", title="Profile saved")
+
+    # Visk Mascot Asset Manager
+    with st.container(border=True):
+        card_header(
+            "Visk on Watch avatar asset",
+            "Upload a PNG, JPG, or WEBP avatar (max 2 MB, auto-cropped to 128x128) or use the local static fallback.",
+        )
+        v_col1, v_col2 = st.columns([1, 3], vertical_alignment="center")
+        active_avatar = str(resolve_visk_avatar_file(company.get("visk_avatar_path")))
+        v_col1.image(active_avatar, width=88, alt="Active Visk on Watch sidebar avatar")
+
+        with v_col2:
+            visk_upload = st.file_uploader(
+                "Upload custom Visk avatar (PNG/JPG/WEBP, <= 2 MB)",
+                type=["png", "jpg", "jpeg", "webp"],
+                key=f"visk_uploader_{ws_id}",
+                disabled=is_read_only_demo(),
+            )
+            with st.container(horizontal=True):
+                if st.button(
+                    "Save Visk avatar",
+                    type="primary",
+                    icon=":material/save:",
+                    disabled=visk_upload is None or is_read_only_demo(),
+                    key=f"save_visk_{ws_id}",
+                ):
+                    if visk_upload is not None and guard_writable("Updating Visk avatar"):
+                        saved_path, err = save_validated_visk_avatar(
+                            visk_upload.getvalue(), visk_upload.name, ws_id
+                        )
+                        if err:
+                            st.error(err, title="Invalid avatar upload")
+                        elif saved_path:
+                            db.update_visk_avatar_path(saved_path, workspace_id=ws_id)
+                            clear_data_cache()
+                            st.toast("Visk avatar updated.")
+                            st.rerun()
+                if st.button(
+                    "Use local static fallback",
+                    type="secondary",
+                    icon=":material/restart_alt:",
+                    disabled=is_read_only_demo(),
+                    key=f"reset_visk_{ws_id}",
+                ):
+                    if guard_writable("Resetting Visk avatar"):
+                        db.update_visk_avatar_path("", workspace_id=ws_id)
+                        clear_data_cache()
+                        st.toast("Restored local static Visk emblem.")
+                        st.rerun()
+
+# ==============================================================================
+# RIGHT: Demo Mode & Workspace Switcher + Deployment Guardrails + Live APIs
+# ==============================================================================
+with col_ops:
+    with st.container(border=True):
+        card_header(
+            "Workspace isolation & shareable Demo Mode",
+            "Test Radar, BOE math, and Teaming in an isolated `demo` workspace without polluting real bids.",
+            badge_text="Demo Ready" if diag["demo_allowed"] else "Prod Locked",
+        )
+        auth_enabled = auth.is_auth_gate_enabled()
+        if auth_enabled:
+            # Never expose other tenants' workspace IDs when multi-tenant keys are enabled
+            allowed_ws = sorted(
+                auth.get_authorized_workspaces()
+                | {ws_id}
+                | ({"demo"} if diag["demo_allowed"] else set())
+            )
+        else:
+            allowed_ws = sorted(set(["default", ws_id] + diag["workspaces"] + (["demo"] if diag["demo_allowed"] else [])))
+
+        w_col1, w_col2 = st.columns([2, 1], vertical_alignment="bottom")
+        chosen_ws = w_col1.selectbox(
+            "Switch active workspace",
+            options=allowed_ws,
+            index=allowed_ws.index(ws_id),
+            key="profile_ws_select",
+        )
+        if w_col2.button("Switch", type="secondary", width="stretch", key="profile_ws_switch"):
+            if chosen_ws == "demo" and auth_enabled and chosen_ws not in auth.get_authorized_workspaces():
+                st.session_state.demo_read_only = True
+            elif chosen_ws != "demo":
+                st.session_state.demo_read_only = False
+            if auth.is_workspace_authorized(chosen_ws):
+                st.session_state.workspace_id = chosen_ws
+                st.session_state.pop("selected_opp_id", None)
+                clear_data_cache()
+                st.rerun()
+            else:
+                st.error("Unlock this workspace with its matching access key below.", title="Authorization required")
+
+        if auth_enabled:
+            with st.expander("Unlock another tenant workspace (requires matching key)", expanded=False):
+                with st.form("switch_tenant_auth_form"):
+                    t_ws = st.text_input("Target Workspace ID", placeholder="e.g. acme_prod")
+                    t_key = st.text_input("Matching workspace key", type="password")
+                    if st.form_submit_button("Verify & switch workspace", type="primary", width="stretch"):
+                        if auth.verify_and_authorize_workspace(t_ws, t_key):
+                            st.session_state.pop("selected_opp_id", None)
+                            clear_data_cache()
+                            st.toast(f"Unlocked and switched to `{t_ws.strip()}`.")
+                            st.rerun()
+                        else:
+                            st.error("Invalid workspace ID or key.", title="Access denied")
+
+        if diag["demo_allowed"]:
+            st.caption("Demo controls are enabled (`GHB_ALLOW_DEMO_MODE`). In production/Railway they stay off by default unless `GHB_ALLOW_DEMO_MODE=true`.")
+            demo_write_allowed = (not auth_enabled) or ("demo" in auth.get_authorized_workspaces())
+            ro_toggle = st.toggle(
+                "Read-Only Demo Mode (when inside `demo` workspace)",
+                value=True if not demo_write_allowed else bool(st.session_state.get("demo_read_only", True)),
+                disabled=not demo_write_allowed,
+                key="profile_demo_ro_toggle",
+            )
+            st.session_state.demo_read_only = True if not demo_write_allowed else ro_toggle
+
+            with st.container(horizontal=True):
+                if st.button(
+                    "Launch / Reset Demo Sandbox",
+                    type="primary",
+                    icon=":material/bolt:",
+                    disabled=not demo_write_allowed,
+                    key="profile_seed_demo_btn",
+                ):
+                    counts = db.seed_workspace_sample_bids("demo", reset_existing=True)
+                    st.session_state.workspace_id = "demo"
+                    st.session_state.demo_read_only = st.session_state.demo_read_only
+                    st.session_state.pop("selected_opp_id", None)
+                    clear_data_cache()
+                    st.success(
+                        f"Seeded isolated `demo` workspace with {counts['opportunities']} bids, "
+                        f"{counts['partners']} teaming partners, and {counts['past_performance']} CPARS citations.",
+                        title="Demo workspace ready",
+                    )
+                    st.rerun()
+        else:
+            st.info(
+                "Demo seeding is disabled in production. Set `GHB_ALLOW_DEMO_MODE=true` to enable a shareable `demo` sandbox.",
+                title="Production mode active",
+            )
+
+    with st.container(border=True):
+        card_header("Live federal data connectors", "Sync directly with SAM.gov and USASpending.gov")
+        key_input = st.text_input(
+            "SAM.gov Public API key",
+            value=st.session_state.get("sam_api_key", ""),
+            type="password",
+            placeholder="Paste SAM.gov API key...",
+            key="profile_sam_key_input",
+        )
+        st.session_state.sam_api_key = key_input
+
+        sync_naics = st.text_input(
+            "Target NAICS for live import",
+            value=company.get("primary_naics", "541512"),
+            key="profile_sync_naics",
+        )
+        with st.container(horizontal=True):
+            if st.button("Sync live SAM.gov", type="primary", icon=":material/sync:", key="profile_sam_sync_btn", disabled=is_read_only_demo()):
+                if guard_writable("Syncing SAM.gov"):
+                    with st.spinner("Fetching live notices from SAM.gov..."):
+                        rows, err = govcon_apis.fetch_sam_opportunities(key_input, sync_naics, days_back=30, limit=8)
+                    if err:
+                        st.warning(err, title="SAM.gov sync notice")
+                    else:
+                        for rec in rows:
+                            db.upsert_opportunity(rec, workspace_id=ws_id)
+                        clear_data_cache()
+                        st.success(f"Imported {len(rows)} live opportunities from SAM.gov.", title="SAM.gov synced")
+
+            if st.button("Sync USASpending", type="secondary", icon=":material/bolt:", key="profile_usa_sync_btn", disabled=is_read_only_demo()):
+                if guard_writable("Syncing USASpending"):
+                    with st.spinner("Querying public USASpending.gov API..."):
+                        rows, err = govcon_apis.fetch_usaspending_expiring_contracts(sync_naics, limit=6)
+                    if err:
+                        st.warning(err, title="USASpending sync notice")
+                    else:
+                        for rec in rows:
+                            db.upsert_opportunity(rec, workspace_id=ws_id)
+                        clear_data_cache()
+                        st.success(f"Imported {len(rows)} live expiring contracts from USASpending.gov.", title="USASpending synced")
+
+    with st.container(border=True):
+        card_header("Pre-deploy persistence & security diagnostics", "Live Railway / production readiness checks")
+        auth_active = bool(os.environ.get("GHB_ACCESS_KEY") or os.environ.get("GHB_WORKSPACE_KEYS"))
+        st.table(
+            {
+                ":material/folder_open: SQLite DB path": f"`{diag['db_path']}`",
+                ":material/folder_open: Visk assets dir": f"`{db.resolve_assets_dir()}`",
+                ":material/verified: SQLite journal mode": f":green-badge[{diag['journal_mode']}]" if diag["journal_mode"] == "WAL" else diag["journal_mode"],
+                ":material/upload_file: RFP upload guardrail": f"Max **{MAX_UPLOAD_MB} MB** · Max **{MAX_PDF_PAGES} pages**",
+                ":material/shield: Access-key gate": ":green-badge[Enabled (Per-Workspace Scope)]" if auth_active else ":orange-badge[Open locally — set GHB_ACCESS_KEY before public deploy]",
+                ":material/wb_twilight: Demo Mode flag": ":blue-badge[Allowed]" if diag["demo_allowed"] else ":gray-badge[Disabled in prod]",
+            },
+            border="horizontal",
+            alt="Deployment diagnostics showing SQLite WAL status, persistent assets directory, upload guardrails, and access gate status",
+        )

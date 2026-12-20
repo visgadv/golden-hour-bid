@@ -1,0 +1,29 @@
+# Local SQLite databases & WAL sidecars
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Secrets & environment files
+.env
+.env.*
+.streamlit/secrets.toml
+
+# Generated / uploaded runtime assets (Railway stores in /data/ghb_assets)
+assets/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.log

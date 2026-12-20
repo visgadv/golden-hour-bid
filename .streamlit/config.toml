@@ -1,0 +1,77 @@
+# Golden Hour Bid — Orbital & Civil Command dark twilight theme
+# Tuned to pair seamlessly with the twilight navy (#0B1220 -> #111B30) and golden-amber hero.
+
+[server]
+enableStaticServing = false
+
+[theme]
+base = "dark"
+font = "'Instrument Sans':https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400..700&display=swap"
+headingFont = "'Fraunces':https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500..700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400..600&display=swap"
+baseFontSize = 14
+baseFontWeight = 400
+codeFontSize = "13px"
+headingFontSizes = ["28px", "21px", "16px", "15px", "14px", "12px"]
+headingFontWeights = [650, 600, 600, 600, 500, 500]
+metricValueFontSize = "1.8rem"
+metricValueFontWeight = 650
+baseRadius = "0.75rem"
+buttonRadius = "0.6rem"
+showWidgetBorder = true
+showSidebarBorder = true
+linkUnderline = false
+paddingTop = "1rem"
+paddingBottom = "3rem"
+
+primaryColor = "#B45309"
+backgroundColor = "#0B1220"
+secondaryBackgroundColor = "#111B30"
+codeBackgroundColor = "#111B30"
+textColor = "#F8FAFC"
+linkColor = "#FBBF24"
+borderColor = "#24324D"
+codeTextColor = "#E2E8F0"
+blueColor = "#38BDF8"
+greenColor = "#4ADE80"
+yellowColor = "#FBBF24"
+orangeColor = "#FB923C"
+redColor = "#F87171"
+violetColor = "#A78BFA"
+grayColor = "#94A3B8"
+chartCategoricalColors = [
+    "#F59E0B",
+    "#38BDF8",
+    "#2DD4BF",
+    "#FB923C",
+    "#A78BFA",
+    "#4ADE80",
+    "#F472B6",
+    "#94A3B8",
+]
+chartSequentialColors = [
+    "#17223B",
+    "#242C47",
+    "#3A374C",
+    "#574247",
+    "#784D3D",
+    "#9C5A2E",
+    "#BD6C1F",
+    "#DC8414",
+    "#F2A322",
+    "#FDE68A",
+]
+dataframeBorderColor = "#24324D"
+dataframeHeaderBackgroundColor = "#162238"
+dataframeHeaderTextColor = "#CBD5E1"
+
+[theme.sidebar]
+paddingTop = "1rem"
+paddingBottom = "1.5rem"
+backgroundColor = "#0A101D"
+secondaryBackgroundColor = "#131E34"
+codeBackgroundColor = "#131E34"
+textColor = "#F8FAFC"
+borderColor = "#22304A"
+primaryColor = "#B45309"
+linkColor = "#FBBF24"
