@@ -91,6 +91,10 @@ def opportunity_drawer(opp_id: int) -> None:
 
     with st.form(f"drawer_capture_form_{opp_id}"):
         statuses = ["Tracking", "Qualifying", "Active Capture", "Proposal In Progress", "Submitted", "No-Bid"]
+        notice_types = ["Sources Sought", "RFI", "Pre-Solicitation", "Recompete Radar", "RFP / Solicitation"]
+        set_asides = ["SDVOSB", "8(a)", "HUBZone", "WOSB", "Total Small Business", "Unrestricted"]
+        clearances = ["None", "Public Trust", "Secret", "Top Secret", "Top Secret / SCI"]
+
         new_status = st.selectbox(
             "Capture pipeline status",
             statuses,
@@ -99,20 +103,111 @@ def opportunity_drawer(opp_id: int) -> None:
         new_shaping = st.text_area(
             "Golden Hour shaping action plan",
             value=opp["shaping_actions"] or "",
-            height=90,
+            height=85,
         )
+
+        with st.expander("Edit full opportunity fields", expanded=False):
+            ed_title = st.text_input("Title", value=str(opp["title"]))
+            ec1, ec2 = st.columns(2)
+            ed_agency = ec1.text_input("Agency", value=str(opp["agency"]))
+            ed_sub = ec2.text_input("Sub-agency", value=str(opp.get("sub_agency") or ""))
+            ec3, ec4, ec5 = st.columns(3)
+            ed_ntype = ec3.selectbox(
+                "Notice type",
+                notice_types,
+                index=notice_types.index(opp["notice_type"]) if opp["notice_type"] in notice_types else 0,
+            )
+            ed_sa = ec4.selectbox(
+                "Set-aside",
+                set_asides,
+                index=set_asides.index(opp["set_aside"]) if opp["set_aside"] in set_asides else len(set_asides) - 1,
+            )
+            ed_naics = ec5.text_input("NAICS", value=str(opp["naics"]))
+            ec6, ec7, ec8 = st.columns(3)
+            ed_val_m = ec6.number_input(
+                "Est. ceiling ($M)",
+                min_value=0.0,
+                max_value=5000.0,
+                value=round(float(opp["estimated_value"]) / 1e6, 2),
+                step=0.5,
+            )
+            try:
+                cur_dl = date.fromisoformat(str(opp["response_deadline"])[:10])
+            except ValueError:
+                cur_dl = date.today() + timedelta(days=14)
+            ed_deadline = ec7.date_input("Response deadline", value=cur_dl)
+            ed_clr = ec8.selectbox(
+                "Clearance",
+                clearances,
+                index=clearances.index(opp["clearance_required"]) if opp["clearance_required"] in clearances else 1,
+            )
+            ec9, ec10 = st.columns(2)
+            ed_vehicle = ec9.text_input("Contract vehicle", value=str(opp.get("contract_vehicle") or "Open Market"))
+            ed_incumbent = ec10.text_input("Incumbent", value=str(opp.get("incumbent_name") or ""))
+            ec11, ec12 = st.columns(2)
+            ed_co_name = ec11.text_input("Contracting Officer", value=str(opp.get("co_name") or ""))
+            ed_co_email = ec12.text_input("CO email", value=str(opp.get("co_email") or ""))
+            ed_desc = st.text_area("Scope summary", value=str(opp.get("description") or ""), height=80)
+
         if st.form_submit_button(
-            "Save capture plan",
+            "Save changes",
             type="primary",
             icon=":material/save:",
             width="stretch",
             disabled=is_read_only_demo(),
         ):
-            if guard_writable("Saving capture plan"):
-                db.update_opportunity_capture_status(opp_id, new_status, new_shaping, workspace_id=ws_id)
-                clear_data_cache()
-                st.toast("Capture plan updated.")
-                st.rerun()
+            if guard_writable("Updating opportunity"):
+                if not ed_title.strip() or not ed_agency.strip():
+                    st.error("Title and agency are required.", title="Missing fields")
+                else:
+                    days_left = max(1, (ed_deadline - date.today()).days)
+                    db.update_opportunity_details(
+                        opp_id,
+                        {
+                            "title": ed_title.strip(),
+                            "agency": ed_agency.strip(),
+                            "sub_agency": ed_sub.strip(),
+                            "notice_type": ed_ntype,
+                            "set_aside": ed_sa,
+                            "naics": ed_naics.strip() or "541512",
+                            "estimated_value": float(ed_val_m) * 1e6,
+                            "response_deadline": ed_deadline.isoformat(),
+                            "golden_hour_days_left": days_left,
+                            "clearance_required": ed_clr,
+                            "contract_vehicle": ed_vehicle.strip() or "Open Market",
+                            "incumbent_name": ed_incumbent.strip() or "New Requirement",
+                            "co_name": ed_co_name.strip(),
+                            "co_email": ed_co_email.strip(),
+                            "description": ed_desc.strip(),
+                            "capture_status": new_status,
+                            "shaping_actions": new_shaping,
+                        },
+                        workspace_id=ws_id,
+                    )
+                    clear_data_cache()
+                    st.toast("Opportunity & capture plan updated.")
+                    st.rerun()
+
+    if not is_read_only_demo():
+        with st.expander("Danger zone — delete opportunity", expanded=False):
+            confirm_del = st.checkbox(
+                f"Confirm permanent deletion of `{opp['notice_id']}` (and its linked scorecards, compliance matrix, and drafts)",
+                key=f"confirm_del_opp_{opp_id}",
+            )
+            if st.button(
+                "Delete opportunity",
+                type="secondary",
+                icon=":material/delete:",
+                disabled=not confirm_del,
+                key=f"delete_opp_btn_{opp_id}",
+            ):
+                if guard_writable("Deleting opportunity"):
+                    db.delete_opportunity(opp_id, workspace_id=ws_id)
+                    if st.session_state.get("selected_opp_id") == opp_id:
+                        st.session_state.pop("selected_opp_id", None)
+                    clear_data_cache()
+                    st.toast(f"Deleted {opp['notice_id']}.")
+                    st.rerun()
 
     st.caption("Jump directly into another module with this opportunity selected:")
     with st.container(horizontal=True):
@@ -331,6 +426,41 @@ with st.container(border=True):
     )
     if not filtered_df.empty:
         export_records = filtered_df.to_dict(orient="records")
+        export_csv_cols = [
+            c
+            for c in [
+                "notice_id",
+                "title",
+                "agency",
+                "sub_agency",
+                "notice_type",
+                "set_aside",
+                "naics",
+                "estimated_value",
+                "response_deadline",
+                "golden_hour_days_left",
+                "urgency_score",
+                "pwin_score",
+                "capture_status",
+                "incumbent_name",
+                "contract_vehicle",
+                "source",
+            ]
+            if c in filtered_df.columns
+        ]
+        export_csv_df = filtered_df[export_csv_cols].copy()
+
+        def _export_pipeline_csv() -> bytes:
+            data = export_csv_df.to_csv(index=False).encode("utf-8")
+            db.log_audit_event(
+                ws_id,
+                "export_csv",
+                "opportunity_batch",
+                ws_id,
+                artifact_bytes=data,
+                metadata={"count": len(export_csv_df), "scope": "filtered_radar"},
+            )
+            return data
 
         def _export_filtered_ics() -> bytes:
             data = build_opportunity_ics(export_records, workspace_id=ws_id)
@@ -344,6 +474,14 @@ with st.container(border=True):
             )
             return data
 
+        controls.download_button(
+            "Export CSV",
+            data=_export_pipeline_csv,
+            file_name=f"golden_hour_{ws_id}_pipeline.csv",
+            mime="text/csv",
+            icon=":material/download:",
+            key="radar_export_all_csv",
+        )
         controls.download_button(
             "Export .ics (48h/24h)",
             data=_export_filtered_ics,
@@ -388,8 +526,36 @@ with st.container(border=True):
                 st.success(f"Synced {len(rows)} live notices from SAM.gov.", title="Sync complete")
                 st.rerun()
 
-    if filtered_df.empty:
-        st.info("No opportunities match your active filters. Click Reset or seed sample bids in Company Profile.", title="No matches")
+    if opps_df.empty:
+        st.info(
+            f"Workspace `{ws_id}` has no opportunities yet. Pull live awards with **Live sync**, add a notice manually, "
+            "or load a starter GovCon sample pipeline below to test all 6 modules right away.",
+            title="Fresh workspace ready",
+        )
+        if not is_read_only_demo() and st.button(
+            "Load starter GovCon pipeline (10 sample bids)",
+            type="primary",
+            icon=":material/bolt:",
+            key=f"radar_seed_starter_{ws_id}",
+        ):
+            if guard_writable("Seeding starter pipeline"):
+                counts = db.seed_workspace_sample_bids(ws_id, reset_existing=False)
+                db.log_audit_event(
+                    ws_id,
+                    "starter_pipeline_seeded",
+                    "workspace",
+                    ws_id,
+                    metadata=counts,
+                )
+                clear_data_cache()
+                st.success(
+                    f"Loaded {counts['opportunities']} sample bids, {counts['partners']} teaming partners, "
+                    f"and {counts['past_performance']} CPARS citations into `{ws_id}`.",
+                    title="Starter pipeline ready",
+                )
+                st.rerun()
+    elif filtered_df.empty:
+        st.info("No opportunities match your active filters. Click Reset to view all opportunities in this workspace.", title="No matches")
     else:
         display_df = filtered_df[
             [

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from core import auth, db
+from core import ai_engine, auth, db
 from core.theme import apply_golden_hour_bid_theme, get_active_theme_mode
 from core.ui_helpers import (
     active_workspace_id,
@@ -184,6 +184,49 @@ apply_golden_hour_bid_theme(
 )
 
 with st.sidebar:
+    # Clear sidebar Q&A history automatically if workspace changed
+    if st.session_state.get("_visk_help_ws") != ws_id:
+        st.session_state._visk_help_ws = ws_id
+        st.session_state.visk_help_history = []
+
+    with st.expander("Ask Visk Help", icon=":material/help:", expanded=False):
+        gemini_cfg = ai_engine.get_gemini_config()
+        if gemini_cfg is None:
+            st.caption("Set `GEMINI_API_KEY` in Railway Variables to enable live AI Q&A.")
+            st.markdown(
+                "**Quick-start workflow:**\n"
+                "1. **Radar:** Sync USASpending/SAM.gov or click *Inspect* for `.ics` alerts.\n"
+                "2. **Bid / No-Bid:** Score 8 factors & model wrap-rate PTW.\n"
+                "3. **RFP Shredder:** Upload PDF/TXT for deterministic page/FAR citations.\n"
+                "4. **Teaming Hub:** Verify FAR 52.219-14 50% workshare compliance.\n"
+                "5. **Proposal Studio:** Draft, save as *Final Ready*, & export audited PDFs."
+            )
+        else:
+            with st.form("visk_help_form", clear_on_submit=True):
+                visk_q = st.text_input(
+                    "Ask how to use any GHB feature",
+                    placeholder="e.g. How does FAR 52.219-14 SSE work?",
+                    label_visibility="collapsed",
+                    key="visk_help_input",
+                )
+                if st.form_submit_button("Ask Visk", type="primary", width="stretch"):
+                    if visk_q.strip():
+                        with st.spinner("Visk is checking the playbook..."):
+                            ans, err = ai_engine.ask_visk_help(visk_q, gemini_cfg=gemini_cfg)
+                        hist = list(st.session_state.get("visk_help_history", []))
+                        hist.append(
+                            {
+                                "q": visk_q.strip(),
+                                "a": ans if ans else f"Unable to answer right now: {err}",
+                            }
+                        )
+                        st.session_state.visk_help_history = hist[-6:]
+
+            for item in reversed(st.session_state.get("visk_help_history", [])):
+                st.markdown(f"**Q:** {item['q']}")
+                st.caption(item["a"])
+                st.divider()
+
     st.space("small")
     mode_tag = "Read-Only Demo" if is_read_only_demo() else ("Demo Sandbox" if ws_id == "demo" else "Live Workspace")
     st.caption(
@@ -206,6 +249,7 @@ with st.sidebar:
         st.session_state.ghb_theme_mode = desired_mode
         st.rerun()
     if auth.is_auth_gate_enabled() and st.button("Lock session", icon=":material/shield:", type="tertiary"):
+        st.session_state.visk_help_history = []
         auth.lock_all_workspaces()
         st.rerun()
 

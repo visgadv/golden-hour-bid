@@ -6,12 +6,13 @@ import os
 
 import streamlit as st
 
-from core import auth, db, govcon_apis
+from core import ai_engine, auth, db, govcon_apis
 from core.rfp_shredder import MAX_PDF_PAGES, MAX_UPLOAD_MB
 from core.scoring import calculate_wrap_multiplier
 from core.ui_helpers import (
     active_workspace_id,
     cached_company_profile,
+    cached_opportunities,
     card_header,
     clear_data_cache,
     guard_writable,
@@ -203,6 +204,7 @@ with col_ops:
                 st.session_state.workspace_id = chosen_ws
                 st.session_state.demo_read_only = target_ro
                 st.session_state.pop("selected_opp_id", None)
+                st.session_state.visk_help_history = []
                 clear_data_cache()
                 st.rerun()
             else:
@@ -300,8 +302,42 @@ with col_ops:
                         st.success(f"Imported {len(rows)} live expiring contracts from USASpending.gov.", title="USASpending synced")
 
     with st.container(border=True):
+        card_header(
+            "Workspace backup & starter pipeline",
+            f"Download an isolated JSON backup for `{ws_id}` or populate sample GovCon bids on an empty workspace.",
+        )
+        ws_opps = cached_opportunities(ws_id)
+        with st.container(horizontal=True):
+            st.download_button(
+                "Download Workspace Backup (.json)",
+                data=lambda: db.export_workspace_backup_json(ws_id),
+                file_name=f"ghb_{ws_id}_backup.json",
+                mime="application/json",
+                icon=":material/download:",
+                key=f"profile_backup_json_{ws_id}",
+            )
+            if st.button(
+                "Load starter sample bids",
+                type="secondary",
+                icon=":material/bolt:",
+                disabled=is_read_only_demo() or not ws_opps.empty,
+                help="Available when this workspace has 0 opportunities so existing capture data is never overwritten.",
+                key=f"profile_seed_starter_{ws_id}",
+            ):
+                if guard_writable("Seeding starter pipeline"):
+                    counts = db.seed_workspace_sample_bids(ws_id, reset_existing=False)
+                    db.log_audit_event(ws_id, "starter_pipeline_seeded", "workspace", ws_id, metadata=counts)
+                    clear_data_cache()
+                    st.success(
+                        f"Loaded {counts['opportunities']} sample bids, {counts['partners']} partners, and {counts['past_performance']} CPARS citations.",
+                        title="Starter pipeline loaded",
+                    )
+                    st.rerun()
+
+    with st.container(border=True):
         card_header("Pre-deploy persistence & security diagnostics", "Live Railway / production readiness checks")
         auth_active = bool(os.environ.get("GHB_ACCESS_KEY") or os.environ.get("GHB_WORKSPACE_KEYS"))
+        gemini_cfg = ai_engine.get_gemini_config()
         chain_ok, chain_count, chain_msg = db.verify_audit_chain(ws_id)
         st.table(
             {
@@ -310,11 +346,12 @@ with col_ops:
                 ":material/verified: SQLite journal mode": f":green-badge[{diag['journal_mode']}]" if diag["journal_mode"] == "WAL" else diag["journal_mode"],
                 ":material/upload_file: RFP upload guardrail": f"Max **{MAX_UPLOAD_MB} MB** · Max **{MAX_PDF_PAGES} pages**",
                 ":material/shield: Access-key gate": ":green-badge[Enabled (Per-Workspace Scope)]" if auth_active else (":red-badge[Fail-Closed in Prod — Set GHB_WORKSPACE_KEYS]" if auth.is_production_env() else ":orange-badge[Open locally — set GHB_WORKSPACE_KEYS before public deploy]"),
+                ":material/auto_awesome: Gemini AI (Draft / OCR / Help)": f":green-badge[Enabled ({gemini_cfg['model']})]" if gemini_cfg else ":gray-badge[Optional — set GEMINI_API_KEY]",
                 ":material/fact_check: Audit hash chain": f":green-badge[{chain_msg}]" if chain_ok else f":red-badge[{chain_msg}]",
                 ":material/wb_twilight: Demo Mode flag": ":blue-badge[Allowed]" if diag["demo_allowed"] else ":gray-badge[Disabled in prod]",
             },
             border="horizontal",
-            alt="Deployment diagnostics showing SQLite WAL status, persistent assets directory, upload guardrails, access gate, and audit chain integrity",
+            alt="Deployment diagnostics showing SQLite WAL status, persistent assets directory, upload guardrails, access gate, Gemini AI status, and audit chain integrity",
         )
         audit_exp = st.expander(f"Recent deterministic audit trail (`{ws_id}` · {chain_count} events)", expanded=False, on_change="rerun")
         if audit_exp.open:

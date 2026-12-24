@@ -1303,6 +1303,80 @@ def update_opportunity_capture_status(
         )
 
 
+def update_opportunity_details(
+    opp_id: int,
+    data: dict[str, Any],
+    *,
+    workspace_id: str,
+) -> None:
+    """Update editable fields on a single opportunity owned strictly by workspace_id."""
+    with db_conn(commit=True) as conn:
+        _assert_opportunity_owner(conn, opp_id, workspace_id)
+        conn.execute(
+            """
+            UPDATE opportunities SET
+                title = ?, agency = ?, sub_agency = ?, notice_type = ?, set_aside = ?,
+                naics = ?, estimated_value = ?, response_deadline = ?, golden_hour_days_left = ?,
+                clearance_required = ?, contract_vehicle = ?, incumbent_name = ?,
+                co_name = ?, co_email = ?, description = ?, capture_status = ?, shaping_actions = ?
+            WHERE id = ? AND workspace_id = ?
+            """,
+            (
+                str(data["title"]).strip(),
+                str(data["agency"]).strip(),
+                str(data.get("sub_agency", "")).strip(),
+                str(data["notice_type"]).strip(),
+                str(data.get("set_aside", "Unrestricted")).strip(),
+                str(data.get("naics", "541512")).strip(),
+                float(data.get("estimated_value", 0.0)),
+                str(data["response_deadline"]).strip(),
+                int(data.get("golden_hour_days_left", 14)),
+                str(data.get("clearance_required", "Public Trust")).strip(),
+                str(data.get("contract_vehicle", "Open Market")).strip(),
+                str(data.get("incumbent_name", "")).strip(),
+                str(data.get("co_name", "")).strip(),
+                str(data.get("co_email", "")).strip(),
+                str(data.get("description", "")).strip(),
+                str(data.get("capture_status", "Tracking")).strip(),
+                str(data.get("shaping_actions", "")).strip(),
+                int(opp_id),
+                workspace_id,
+            ),
+        )
+        log_audit_event(
+            workspace_id,
+            "opportunity_updated",
+            "opportunity",
+            str(opp_id),
+            metadata={"title": str(data["title"]).strip(), "capture_status": str(data.get("capture_status", "Tracking"))},
+            _conn=conn,
+        )
+
+
+def delete_opportunity(opp_id: int, *, workspace_id: str) -> bool:
+    """Delete an opportunity (and cascaded child records) strictly within workspace_id."""
+    with db_conn(commit=True) as conn:
+        row = conn.execute(
+            "SELECT notice_id, title FROM opportunities WHERE id = ? AND workspace_id = ?",
+            (int(opp_id), workspace_id),
+        ).fetchone()
+        if row is None:
+            raise PermissionError(f"Opportunity {opp_id} does not belong to workspace '{workspace_id}'.")
+        conn.execute(
+            "DELETE FROM opportunities WHERE id = ? AND workspace_id = ?",
+            (int(opp_id), workspace_id),
+        )
+        log_audit_event(
+            workspace_id,
+            "opportunity_deleted",
+            "opportunity",
+            str(opp_id),
+            metadata={"notice_id": str(row["notice_id"]), "title": str(row["title"])},
+            _conn=conn,
+        )
+        return True
+
+
 def upsert_opportunity(record: dict[str, Any], workspace_id: str = "default") -> int:
     with db_conn(commit=True) as conn:
         cur = conn.cursor()
@@ -1837,3 +1911,142 @@ def load_agency_spend_df(agency: str | None = None) -> pd.DataFrame:
             "SELECT * FROM agency_spend_history ORDER BY agency ASC, fiscal_year ASC",
             conn,
         )
+
+
+def export_workspace_backup_json(workspace_id: str) -> bytes:
+    """Export a strictly workspace-isolated JSON snapshot of all tenant data and audit logs."""
+    ws = (workspace_id or "default").strip() or "default"
+    chain_ok, chain_count, chain_msg = verify_audit_chain(ws)
+
+    with db_conn() as conn:
+        profile_row = conn.execute(
+            "SELECT * FROM company_profile WHERE workspace_id = ?", (ws,)
+        ).fetchone()
+        opps = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM opportunities WHERE workspace_id = ? ORDER BY id ASC", (ws,)
+            ).fetchall()
+        ]
+        opp_ids = [int(o["id"]) for o in opps]
+        scorecards = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT b.* FROM bid_scorecards b
+                JOIN opportunities o ON o.id = b.opportunity_id
+                WHERE o.workspace_id = ?
+                ORDER BY b.opportunity_id ASC
+                """,
+                (ws,),
+            ).fetchall()
+        ]
+        pricing = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT p.* FROM pricing_lines p
+                JOIN opportunities o ON o.id = p.opportunity_id
+                WHERE o.workspace_id = ?
+                ORDER BY p.id ASC
+                """,
+                (ws,),
+            ).fetchall()
+        ]
+        compliance = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT c.* FROM compliance_items c
+                JOIN opportunities o ON o.id = c.opportunity_id
+                WHERE o.workspace_id = ?
+                ORDER BY c.id ASC
+                """,
+                (ws,),
+            ).fetchall()
+        ]
+        partners = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM teaming_partners WHERE workspace_id = ? ORDER BY id ASC", (ws,)
+            ).fetchall()
+        ]
+        deals = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT d.* FROM teaming_deals d
+                JOIN opportunities o ON o.id = d.opportunity_id
+                JOIN teaming_partners p ON p.id = d.partner_id
+                WHERE o.workspace_id = ? AND p.workspace_id = ?
+                ORDER BY d.id ASC
+                """,
+                (ws, ws),
+            ).fetchall()
+        ]
+        past_perf = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM past_performance WHERE workspace_id = ? ORDER BY id ASC", (ws,)
+            ).fetchall()
+        ]
+        drafts = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT d.* FROM proposal_drafts d
+                JOIN opportunities o ON o.id = d.opportunity_id
+                WHERE o.workspace_id = ?
+                ORDER BY d.id ASC
+                """,
+                (ws,),
+            ).fetchall()
+        ]
+        audits = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM audit_logs WHERE workspace_id = ? ORDER BY id ASC", (ws,)
+            ).fetchall()
+        ]
+
+    snapshot = {
+        "schema_version": "ghb-backup-v1",
+        "exported_at_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "workspace_id": ws,
+        "audit_chain_status": {
+            "verified": chain_ok,
+            "event_count": chain_count,
+            "message": chain_msg,
+        },
+        "counts": {
+            "opportunities": len(opp_ids),
+            "bid_scorecards": len(scorecards),
+            "pricing_lines": len(pricing),
+            "compliance_items": len(compliance),
+            "teaming_partners": len(partners),
+            "teaming_deals": len(deals),
+            "past_performance": len(past_perf),
+            "proposal_drafts": len(drafts),
+            "audit_logs": len(audits),
+        },
+        "company_profile": dict(profile_row) if profile_row else None,
+        "opportunities": opps,
+        "bid_scorecards": scorecards,
+        "pricing_lines": pricing,
+        "compliance_items": compliance,
+        "teaming_partners": partners,
+        "teaming_deals": deals,
+        "past_performance": past_perf,
+        "proposal_drafts": drafts,
+        "audit_logs": audits,
+    }
+    payload_bytes = json.dumps(snapshot, indent=2, sort_keys=True, default=str).encode("utf-8")
+    log_audit_event(
+        ws,
+        "workspace_backup_exported",
+        "workspace",
+        ws,
+        artifact_bytes=payload_bytes,
+        metadata={"opportunity_count": len(opp_ids), "audit_count": len(audits)},
+    )
+    return payload_bytes

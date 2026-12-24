@@ -6,7 +6,7 @@ import json
 
 import streamlit as st
 
-from core import db
+from core import ai_engine, db
 from core.ics_export import build_opportunity_ics
 from core.proposal_engine import (
     build_capability_pdf_bytes,
@@ -133,6 +133,13 @@ if studio_view == "Proposal & Sources Sought Drafter":
                 st.badge(f"Workspace: {ws_id}", color="blue")
                 st.badge(f"Solicitation: {opp['notice_id']}", color="gray")
 
+            gemini_cfg = ai_engine.get_gemini_config()
+            ai_focus = st.text_input(
+                "Optional AI drafting guidance (Gemini)",
+                placeholder="e.g. Emphasize 30-day transition-in, Zero-Trust cATO, and SDVOSB Rule-of-Two...",
+                key=f"ai_focus_{ws_id}_{opp_id}_{section_name}",
+                disabled=is_read_only_demo() or gemini_cfg is None,
+            )
             with st.container(horizontal=True):
                 if st.button(
                     "Regenerate from vault & matrix",
@@ -148,6 +155,44 @@ if studio_view == "Proposal & Sources Sought Drafter":
                     )
                     st.toast("Draft refreshed with latest past performance & compliance citations.")
                     st.rerun()
+                if st.button(
+                    "AI Enhance Draft (Gemini)",
+                    icon=":material/bolt:",
+                    type="secondary",
+                    key=f"ai_enhance_{opp_id}",
+                    disabled=is_read_only_demo() or gemini_cfg is None,
+                    help="Polishes the section using only this workspace's selected opportunity, CPARS vault, and compliance matrix.",
+                ):
+                    if guard_writable("AI proposal drafting"):
+                        cur_themes = [t.strip() for t in str(st.session_state.get(themes_key, "")).splitlines() if t.strip()]
+                        with st.spinner("Drafting evaluator-ready section with Gemini..."):
+                            ai_md, ai_err = ai_engine.enhance_proposal_draft_with_gemini(
+                                section_name,
+                                company,
+                                opp,
+                                ranked_pp,
+                                compliance_df,
+                                cur_themes,
+                                str(st.session_state.get(editor_key, initial_md)),
+                                focus_instruction=ai_focus,
+                                gemini_cfg=gemini_cfg,
+                            )
+                        if ai_err:
+                            st.error(ai_err, title="AI drafting error")
+                        elif ai_md:
+                            st.session_state[editor_key] = ai_md
+                            db.log_audit_event(
+                                ws_id,
+                                "proposal_ai_drafted",
+                                "proposal_draft",
+                                f"{opp_id}:{section_name}",
+                                artifact_bytes=ai_md.encode("utf-8"),
+                                metadata={"section_name": section_name, "model": gemini_cfg["model"]},
+                            )
+                            st.toast("AI-enhanced draft ready — review and click Save draft to persist.")
+                            st.rerun()
+            if gemini_cfg is None:
+                st.caption("Tip: Set `GEMINI_API_KEY` in Railway Variables to unlock AI-assisted proposal polishing.")
 
             themes_text = st.text_area(
                 "Win themes (one Feature -> Benefit -> Proof theme per line)",

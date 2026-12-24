@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from core import db
+from core import ai_engine, db
 from core.rfp_shredder import (
     MAX_PDF_PAGES,
     MAX_UPLOAD_MB,
@@ -64,7 +64,9 @@ with st.container(border=True):
             key="shredder_file_uploader",
         )
         if uploaded is not None:
-            report = extract_text_from_upload(uploaded.getvalue(), uploaded.name)
+            file_bytes = uploaded.getvalue()
+            report = extract_text_from_upload(file_bytes, uploaded.name)
+            ocr_cache_key = f"rfp_ocr_{ws_id}_{opp_id}_{uploaded.name}_{len(file_bytes)}"
             if report["error"]:
                 st.error(report["error"], title="Upload blocked by guardrail")
             else:
@@ -84,10 +86,16 @@ with st.container(border=True):
                 if report["is_scanned_warning"]:
                     sample_empty = ", ".join(str(p) for p in report["empty_pages"][:12])
                     more = " ..." if len(report["empty_pages"]) > 12 else ""
-                    if report["text_pages"] == 0:
+                    if ocr_cache_key in st.session_state:
+                        raw_text = str(st.session_state[ocr_cache_key])
+                        st.success(
+                            f"Loaded Gemini Vision OCR transcript for `{uploaded.name}` ({len(raw_text):,} chars). Ready to shred below.",
+                            title="Vision OCR complete",
+                        )
+                    elif report["text_pages"] == 0:
                         st.error(
                             f"No selectable text was found across all {report['page_count']} pages. "
-                            "This solicitation appears to be a scanned/image-only PDF. Run OCR (Adobe Acrobat / OCRmyPDF) "
+                            "This solicitation appears to be a scanned/image-only PDF. Run Gemini Vision OCR below "
                             "or switch to 'Paste solicitation text' to shred Section C/L/M requirements.",
                             title="Scanned / image-only PDF detected",
                         )
@@ -95,9 +103,41 @@ with st.container(border=True):
                     else:
                         st.warning(
                             f"{len(report['empty_pages'])} of {report['page_count']} pages had little or no extractable text "
-                            f"(pages: {sample_empty}{more}). Verify whether scanned attachments contain additional requirements.",
+                            f"(pages: {sample_empty}{more}). Run Gemini Vision OCR below to capture scanned pages.",
                             title="Partial scanned-PDF warning",
                         )
+
+                    gemini_cfg = ai_engine.get_gemini_config()
+                    if gemini_cfg is None:
+                        st.info(
+                            "Set `GEMINI_API_KEY` in Railway Variables to enable one-click Vision OCR for scanned PDFs.",
+                            title="Vision OCR available with Gemini",
+                        )
+                    elif st.button(
+                        "Run Gemini Vision OCR on scanned PDF",
+                        type="secondary",
+                        icon=":material/document_scanner:",
+                        disabled=is_read_only_demo(),
+                        key=f"ocr_btn_{opp_id}",
+                    ):
+                        if guard_writable("Running Vision OCR"):
+                            with st.spinner(f"Transcribing scanned PDF '{uploaded.name}' with Gemini Vision OCR..."):
+                                ocr_text, ocr_err = ai_engine.ocr_scanned_pdf_with_gemini(
+                                    file_bytes, uploaded.name, gemini_cfg=gemini_cfg
+                                )
+                            if ocr_err:
+                                st.error(ocr_err, title="Vision OCR failed")
+                            elif ocr_text:
+                                st.session_state[ocr_cache_key] = ocr_text
+                                db.log_audit_event(
+                                    ws_id,
+                                    "rfp_ocr_extracted",
+                                    "rfp_upload",
+                                    f"{opp_id}:{uploaded.name}",
+                                    artifact_bytes=file_bytes,
+                                    metadata={"filename": uploaded.name, "extracted_chars": len(ocr_text)},
+                                )
+                                st.rerun()
     else:
         raw_text = st.text_area(
             "Paste Section C / L / M / I text",

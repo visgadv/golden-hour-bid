@@ -362,7 +362,104 @@ class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
         self.assertIn("workspace_unlocked", actions)
 
     # -----------------------------------------------------------------------
-    # 7. All 6 App Routes + Entrypoint Smoke Check
+    # 7. Opportunity Edit / Delete & Workspace-Isolated JSON Backup
+    # -----------------------------------------------------------------------
+    def test_opportunity_edit_delete_and_isolated_json_backup(self) -> None:
+        import json
+        from core import db
+
+        db.seed_workspace_sample_bids("ws_alpha", reset_existing=True)
+        db.seed_workspace_sample_bids("ws_beta", reset_existing=True)
+
+        alpha_opp = db.load_opportunities_df("ws_alpha").iloc[0].to_dict()
+        alpha_id = int(alpha_opp["id"])
+
+        # Cross-workspace edit/delete blocked
+        with self.assertRaises(PermissionError):
+            db.update_opportunity_details(
+                alpha_id,
+                {**alpha_opp, "title": "Hijacked Title"},
+                workspace_id="ws_beta",
+            )
+        with self.assertRaises(PermissionError):
+            db.delete_opportunity(alpha_id, workspace_id="ws_beta")
+
+        # Owner edit succeeds & logs audit
+        db.update_opportunity_details(
+            alpha_id,
+            {**alpha_opp, "title": "Updated Alpha Title", "capture_status": "Active Capture"},
+            workspace_id="ws_alpha",
+        )
+        refreshed = db.get_opportunity_by_id(alpha_id, workspace_id="ws_alpha")
+        self.assertIsNotNone(refreshed)
+        self.assertEqual(refreshed["title"], "Updated Alpha Title")
+
+        # Isolated JSON backup includes ONLY ws_alpha
+        raw_backup = db.export_workspace_backup_json("ws_alpha")
+        snap = json.loads(raw_backup.decode("utf-8"))
+        self.assertEqual(snap["workspace_id"], "ws_alpha")
+        self.assertTrue(snap["audit_chain_status"]["verified"])
+        self.assertTrue(all(o["workspace_id"] == "ws_alpha" for o in snap["opportunities"]))
+        self.assertTrue(all(p["workspace_id"] == "ws_alpha" for p in snap["teaming_partners"]))
+        self.assertTrue(all(a["workspace_id"] == "ws_alpha" for a in snap["audit_logs"]))
+
+        # Owner delete succeeds & cascades cleanly
+        self.assertTrue(db.delete_opportunity(alpha_id, workspace_id="ws_alpha"))
+        self.assertIsNone(db.get_opportunity_by_id(alpha_id, workspace_id="ws_alpha"))
+
+    # -----------------------------------------------------------------------
+    # 8. Gemini AI Engine (Help, Scanned-PDF OCR, Proposal Enhance) & Redaction
+    # -----------------------------------------------------------------------
+    def test_gemini_ai_helpers_and_key_redaction(self) -> None:
+        from core import ai_engine, db
+
+        os.environ.pop("GEMINI_API_KEY", None)
+        self.assertIsNone(ai_engine.get_gemini_config())
+        ans, err = ai_engine.ask_visk_help("How do I export a PDF?")
+        self.assertIsNone(ans)
+        self.assertIn("GEMINI_API_KEY", err or "")
+
+        secret = "AIza_TEST_SECRET_KEY_77777"
+        cfg = {"api_key": secret, "model": "gemini-3.8-flash"}
+
+        # Error path must never leak GEMINI_API_KEY
+        with patch("core.ai_engine.requests.post") as mock_post:
+            mock_post.side_effect = requests.ConnectionError(f"Connection failed key={secret}")
+            _, err_msg = ai_engine.ask_visk_help("How does PTW work?", gemini_cfg=cfg)
+            self.assertIsNotNone(err_msg)
+            self.assertNotIn(secret, err_msg or "")
+
+        # Success paths for Help, Scanned-PDF OCR, and Proposal Draft Enhance
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "--- PAGE 1 ---\nThe contractor shall provide Zero-Trust support."}]}}]
+        }
+        with patch("core.ai_engine.requests.post", return_value=mock_resp) as mock_post:
+            help_ans, help_err = ai_engine.ask_visk_help("How does FAR 52.219-14 work?", gemini_cfg=cfg)
+            self.assertIsNone(help_err)
+            self.assertIn("Zero-Trust", help_ans or "")
+            # Confirm key passed strictly in header, never query string
+            call_kwargs = mock_post.call_args.kwargs
+            self.assertEqual(call_kwargs["headers"]["x-goog-api-key"], secret)
+            self.assertNotIn(secret, mock_post.call_args.args[0])
+
+            ocr_text, ocr_err = ai_engine.ocr_scanned_pdf_with_gemini(b"%PDF-1.4 fake", "scan.pdf", gemini_cfg=cfg)
+            self.assertIsNone(ocr_err)
+            self.assertIn("--- PAGE 1 ---", ocr_text or "")
+
+            opp = db.load_opportunities_df("default").iloc[0].to_dict()
+            company = db.get_company_profile("default")
+            pp = db.load_past_performance_df("default")
+            comp = db.load_compliance_df(int(opp["id"]), workspace_id="default")
+            draft_md, draft_err = ai_engine.enhance_proposal_draft_with_gemini(
+                "Exec Summary", company, opp, pp, comp, ["Theme 1"], "Base draft", gemini_cfg=cfg
+            )
+            self.assertIsNone(draft_err)
+            self.assertTrue(bool(draft_md))
+
+    # -----------------------------------------------------------------------
+    # 9. All 6 App Routes + Dark/Light Mode + Ask Visk Help AppTest Smoke Check
     # -----------------------------------------------------------------------
     def test_apptest_all_routes_render_cleanly(self) -> None:
         from streamlit.testing.v1 import AppTest
@@ -382,6 +479,20 @@ class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
                 if page_path is not None:
                     at.switch_page(page_path).run()
                 self.assertFalse(at.exception, f"{page_path}: {at.exception}")
+
+        # Verify Light mode toggle & Ask Visk Help with mocked GEMINI_API_KEY
+        os.environ["GEMINI_API_KEY"] = "AIza_MOCK_KEY_FOR_APPTEST"
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "Use Bid / No-Bid to compute PWin."}]}}]
+        }
+        with patch("core.ai_engine.requests.post", return_value=mock_resp):
+            at = AppTest.from_file(str(GHB_ROOT / "streamlit_app.py"), default_timeout=20).run()
+            self.assertFalse(at.exception, str(at.exception))
+            at.toggle(key="ghb_light_mode_toggle").set_value(True).run()
+            self.assertFalse(at.exception, str(at.exception))
+            self.assertEqual(at.session_state["ghb_theme_mode"], "light")
 
 
 if __name__ == "__main__":
