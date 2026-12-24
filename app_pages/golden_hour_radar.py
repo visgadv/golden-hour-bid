@@ -34,9 +34,9 @@ st.caption(
 
 @st.dialog("Capture brief & shaping plan", width="large", position="right")
 def opportunity_drawer(opp_id: int) -> None:
-    opp = db.get_opportunity_by_id(opp_id)
+    opp = db.get_opportunity_by_id(opp_id, workspace_id=ws_id)
     if not opp:
-        st.error("Opportunity not found.")
+        st.error("Opportunity not found in this workspace.")
         return
 
     st.session_state.selected_opp_id = int(opp_id)
@@ -67,10 +67,21 @@ def opportunity_drawer(opp_id: int) -> None:
     st.markdown("**Scope summary**")
     st.write(opp["description"])
 
-    ics_single = build_opportunity_ics([opp], workspace_id=ws_id)
+    def _export_single_ics() -> bytes:
+        data = build_opportunity_ics([opp], workspace_id=ws_id)
+        db.log_audit_event(
+            ws_id,
+            "export_ics",
+            "opportunity",
+            str(opp_id),
+            artifact_bytes=data,
+            metadata={"notice_id": opp["notice_id"], "scope": "single"},
+        )
+        return data
+
     st.download_button(
         "Download deadline .ics (48h & 24h alerts)",
-        data=ics_single,
+        data=_export_single_ics,
         file_name=f"{opp['notice_id']}_deadline.ics",
         mime="text/calendar",
         icon=":material/schedule:",
@@ -98,7 +109,7 @@ def opportunity_drawer(opp_id: int) -> None:
             disabled=is_read_only_demo(),
         ):
             if guard_writable("Saving capture plan"):
-                db.update_opportunity_capture_status(opp_id, new_status, new_shaping)
+                db.update_opportunity_capture_status(opp_id, new_status, new_shaping, workspace_id=ws_id)
                 clear_data_cache()
                 st.toast("Capture plan updated.")
                 st.rerun()
@@ -319,10 +330,23 @@ with st.container(border=True):
         badge_text="Golden Hour Window",
     )
     if not filtered_df.empty:
-        ics_all = build_opportunity_ics(filtered_df.to_dict(orient="records"), workspace_id=ws_id)
+        export_records = filtered_df.to_dict(orient="records")
+
+        def _export_filtered_ics() -> bytes:
+            data = build_opportunity_ics(export_records, workspace_id=ws_id)
+            db.log_audit_event(
+                ws_id,
+                "export_ics",
+                "opportunity_batch",
+                ws_id,
+                artifact_bytes=data,
+                metadata={"count": len(export_records), "scope": "filtered_radar"},
+            )
+            return data
+
         controls.download_button(
             "Export .ics (48h/24h)",
-            data=ics_all,
+            data=_export_filtered_ics,
             file_name=f"golden_hour_{ws_id}_deadlines.ics",
             mime="text/calendar",
             icon=":material/schedule:",

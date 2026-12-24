@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
-from datetime import date, timedelta
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pandas as pd
 
@@ -54,41 +56,54 @@ def is_demo_mode_allowed() -> bool:
     return not is_prod
 
 
-DB_PATH: Path = resolve_db_path()
-
-
 def get_connection() -> sqlite3.Connection:
-    """Open a SQLite connection with WAL mode, busy timeout, and foreign keys enabled."""
+    """Open a SQLite connection with busy timeout and foreign keys enabled (WAL set once in init_db)."""
     db_file = resolve_db_path()
-    conn = sqlite3.connect(str(db_file), timeout=15.0, check_same_thread=False)
+    conn = sqlite3.connect(str(db_file), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA busy_timeout=15000;")
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
-def get_db_diagnostics() -> dict[str, Any]:
-    """Return active DB path, journal mode, and table counts for admin diagnostics."""
+@contextmanager
+def db_conn(*, commit: bool = False) -> Iterator[sqlite3.Connection]:
+    """Safe SQLite connection context manager ensuring commit/rollback and leak-free close."""
     conn = get_connection()
-    journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
-    workspaces = [r[0] for r in conn.execute("SELECT DISTINCT workspace_id FROM company_profile").fetchall()]
-    conn.close()
+    try:
+        yield conn
+        if commit:
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_db_diagnostics() -> dict[str, Any]:
+    """Return active DB path, journal mode, and workspace summary for diagnostics."""
+    with db_conn() as conn:
+        journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        workspaces = [r[0] for r in conn.execute("SELECT DISTINCT workspace_id FROM company_profile").fetchall()]
+        audit_total = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
     return {
         "db_path": str(resolve_db_path()),
         "journal_mode": str(journal_mode).upper(),
         "workspaces": workspaces,
         "demo_allowed": is_demo_mode_allowed(),
+        "audit_events_total": int(audit_total),
     }
 
 
 def init_db(default_workspace: str = "default") -> None:
-    """Create multi-workspace schema with WAL mode and seed initial data if empty."""
-    conn = get_connection()
-    cur = conn.cursor()
+    """Create multi-workspace schema with WAL mode (configured once) and seed initial data if empty."""
+    with db_conn(commit=True) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        cur = conn.cursor()
 
-    cur.executescript(
+        cur.executescript(
         """
         CREATE TABLE IF NOT EXISTS company_profile (
             workspace_id TEXT PRIMARY KEY,
@@ -260,27 +275,39 @@ def init_db(default_workspace: str = "default") -> None:
             small_biz_share REAL NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace_id TEXT NOT NULL,
+            actor TEXT NOT NULL DEFAULT 'workspace_user',
+            action TEXT NOT NULL,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL DEFAULT '',
+            artifact_sha256 TEXT NOT NULL DEFAULT '',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            prev_hash TEXT NOT NULL,
+            event_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_opps_ws ON opportunities(workspace_id);
         CREATE INDEX IF NOT EXISTS idx_partners_ws ON teaming_partners(workspace_id);
         CREATE INDEX IF NOT EXISTS idx_pp_ws ON past_performance(workspace_id);
+        CREATE INDEX IF NOT EXISTS idx_audit_ws ON audit_logs(workspace_id, id DESC);
         """
-    )
+        )
 
-    # Seed agency spend history once globally
-    spend_count = cur.execute("SELECT COUNT(*) FROM agency_spend_history").fetchone()[0]
-    if spend_count == 0:
-        _seed_agency_spend(conn)
+        # Seed agency spend history once globally
+        spend_count = cur.execute("SELECT COUNT(*) FROM agency_spend_history").fetchone()[0]
+        if spend_count == 0:
+            _seed_agency_spend(conn)
 
-    # Ensure default workspace exists; seed sample data for local/demo startup when empty
-    ensure_workspace_profile(conn, default_workspace)
-    opp_count = cur.execute(
-        "SELECT COUNT(*) FROM opportunities WHERE workspace_id = ?", (default_workspace,)
-    ).fetchone()[0]
-    if opp_count == 0 and is_demo_mode_allowed():
-        seed_workspace_sample_bids(default_workspace, reset_existing=False, _conn=conn)
-
-    conn.commit()
-    conn.close()
+        # Ensure default workspace exists; seed sample data for local/demo startup when empty
+        ensure_workspace_profile(conn, default_workspace)
+        opp_count = cur.execute(
+            "SELECT COUNT(*) FROM opportunities WHERE workspace_id = ?", (default_workspace,)
+        ).fetchone()[0]
+        if opp_count == 0 and is_demo_mode_allowed():
+            seed_workspace_sample_bids(default_workspace, reset_existing=False, _conn=conn)
 
 
 def ensure_workspace_profile(conn: sqlite3.Connection, workspace_id: str) -> None:
@@ -374,6 +401,24 @@ def seed_workspace_sample_bids(
     """Populate realistic GovCon sample opportunities, partners, BOE, and CPARS for a single workspace."""
     owns_conn = _conn is None
     conn = _conn if _conn is not None else get_connection()
+    try:
+        return _seed_workspace_sample_bids_impl(conn, workspace_id, reset_existing=reset_existing, owns_conn=owns_conn)
+    except Exception:
+        if owns_conn:
+            conn.rollback()
+        raise
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def _seed_workspace_sample_bids_impl(
+    conn: sqlite3.Connection,
+    workspace_id: str,
+    *,
+    reset_existing: bool = True,
+    owns_conn: bool = True,
+) -> dict[str, int]:
     cur = conn.cursor()
     today = date.today()
 
@@ -954,256 +999,478 @@ def seed_workspace_sample_bids(
 
     if owns_conn:
         conn.commit()
-        conn.close()
     return {"opportunities": len(opp_id_by_notice), "partners": len(partner_id_by_name), "past_performance": len(past_perf)}
+
+
+# --- Deterministic Hash-Chained Audit Log Helpers ---
+
+
+def _compute_audit_event_hash(
+    *,
+    prev_hash: str,
+    workspace_id: str,
+    actor: str,
+    action: str,
+    entity_type: str,
+    entity_id: str,
+    artifact_sha256: str,
+    metadata_json: str,
+    created_at: str,
+) -> str:
+    payload = "|".join(
+        [
+            prev_hash,
+            workspace_id,
+            actor,
+            action,
+            entity_type,
+            entity_id,
+            artifact_sha256,
+            metadata_json,
+            created_at,
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def log_audit_event(
+    workspace_id: str,
+    action: str,
+    entity_type: str,
+    entity_id: str = "",
+    *,
+    artifact_bytes: bytes | None = None,
+    artifact_sha256: str = "",
+    metadata: dict[str, Any] | None = None,
+    actor: str = "workspace_user",
+    _conn: sqlite3.Connection | None = None,
+) -> dict[str, str]:
+    """Append a deterministic, per-workspace hash-chained audit record to audit_logs."""
+    ws = (workspace_id or "default").strip() or "default"
+    digest = artifact_sha256 or (hashlib.sha256(artifact_bytes).hexdigest() if artifact_bytes is not None else "")
+    meta_json = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"), default=str)
+    created_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+    def _insert(conn: sqlite3.Connection) -> dict[str, str]:
+        prev_row = conn.execute(
+            "SELECT event_hash FROM audit_logs WHERE workspace_id = ? ORDER BY id DESC LIMIT 1",
+            (ws,),
+        ).fetchone()
+        prev_hash = str(prev_row["event_hash"]) if prev_row else "GENESIS"
+        event_hash = _compute_audit_event_hash(
+            prev_hash=prev_hash,
+            workspace_id=ws,
+            actor=actor,
+            action=action,
+            entity_type=entity_type,
+            entity_id=str(entity_id),
+            artifact_sha256=digest,
+            metadata_json=meta_json,
+            created_at=created_at,
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO audit_logs (
+                workspace_id, actor, action, entity_type, entity_id,
+                artifact_sha256, metadata_json, prev_hash, event_hash, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ws, actor, action, entity_type, str(entity_id), digest, meta_json, prev_hash, event_hash, created_at),
+        )
+        row_id = int(cur.lastrowid)
+        return {
+            "audit_id": f"GHB-{row_id:06d}",
+            "event_hash": event_hash,
+            "prev_hash": prev_hash,
+            "artifact_sha256": digest,
+            "created_at": created_at,
+        }
+
+    if _conn is not None:
+        return _insert(_conn)
+
+    # Serialize chain tip writes with BEGIN IMMEDIATE so concurrent exports never fork the hash chain
+    conn = get_connection()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        rec = _insert(conn)
+        conn.execute("COMMIT")
+        return rec
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def load_audit_logs_df(workspace_id: str, limit: int = 50) -> pd.DataFrame:
+    """Load recent deterministic audit log entries scoped strictly to workspace_id."""
+    with db_conn() as conn:
+        return pd.read_sql_query(
+            """
+            SELECT id, created_at, actor, action, entity_type, entity_id,
+                   artifact_sha256, event_hash, prev_hash, metadata_json
+            FROM audit_logs
+            WHERE workspace_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            conn,
+            params=(workspace_id, int(limit)),
+        )
+
+
+def verify_audit_chain(workspace_id: str) -> tuple[bool, int, str]:
+    """Deterministically verify the full SHA-256 hash chain for a single workspace."""
+    with db_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, workspace_id, actor, action, entity_type, entity_id,
+                   artifact_sha256, metadata_json, prev_hash, event_hash, created_at
+            FROM audit_logs
+            WHERE workspace_id = ?
+            ORDER BY id ASC
+            """,
+            (workspace_id,),
+        ).fetchall()
+
+    expected_prev = "GENESIS"
+    for r in rows:
+        if str(r["prev_hash"]) != expected_prev:
+            return False, len(rows), f"Broken prev_hash link at audit row id={r['id']}"
+        recomputed = _compute_audit_event_hash(
+            prev_hash=str(r["prev_hash"]),
+            workspace_id=str(r["workspace_id"]),
+            actor=str(r["actor"]),
+            action=str(r["action"]),
+            entity_type=str(r["entity_type"]),
+            entity_id=str(r["entity_id"]),
+            artifact_sha256=str(r["artifact_sha256"]),
+            metadata_json=str(r["metadata_json"]),
+            created_at=str(r["created_at"]),
+        )
+        if recomputed != str(r["event_hash"]):
+            return False, len(rows), f"Hash mismatch at audit row id={r['id']}"
+        expected_prev = str(r["event_hash"])
+    return True, len(rows), f"Verified {len(rows)} hash-chained event(s)"
+
+
+# --- Workspace Ownership Guard ---
+
+
+def _assert_opportunity_owner(conn: sqlite3.Connection, opp_id: int, workspace_id: str) -> None:
+    row = conn.execute(
+        "SELECT 1 FROM opportunities WHERE id = ? AND workspace_id = ?",
+        (int(opp_id), workspace_id),
+    ).fetchone()
+    if row is None:
+        raise PermissionError(f"Opportunity {opp_id} does not belong to workspace '{workspace_id}'.")
+
+
+def _assert_partner_owner(conn: sqlite3.Connection, partner_id: int, workspace_id: str) -> None:
+    row = conn.execute(
+        "SELECT 1 FROM teaming_partners WHERE id = ? AND workspace_id = ?",
+        (int(partner_id), workspace_id),
+    ).fetchone()
+    if row is None:
+        raise PermissionError(f"Teaming partner {partner_id} does not belong to workspace '{workspace_id}'.")
 
 
 # --- Workspace-Scoped Query & Mutation Helpers ---
 
 
 def get_company_profile(workspace_id: str = "default") -> dict[str, Any]:
-    conn = get_connection()
-    ensure_workspace_profile(conn, workspace_id)
-    conn.commit()
-    row = conn.execute(
-        "SELECT * FROM company_profile WHERE workspace_id = ?", (workspace_id,)
-    ).fetchone()
-    conn.close()
-    return dict(row) if row else {}
+    with db_conn(commit=True) as conn:
+        ensure_workspace_profile(conn, workspace_id)
+        row = conn.execute(
+            "SELECT * FROM company_profile WHERE workspace_id = ?", (workspace_id,)
+        ).fetchone()
+        return dict(row) if row else {}
 
 
 def update_company_profile(data: dict[str, Any], workspace_id: str = "default") -> None:
-    conn = get_connection()
-    ensure_workspace_profile(conn, workspace_id)
-    conn.execute(
-        """
-        UPDATE company_profile SET
-            company_name = ?, uei = ?, cage_code = ?, primary_naics = ?,
-            secondary_naics = ?, certifications = ?, clearance_level = ?,
-            gsa_schedules = ?, capabilities_summary = ?, differentiators = ?,
-            fringe_rate = ?, overhead_rate = ?, ga_rate = ?, target_fee = ?, location = ?
-        WHERE workspace_id = ?
-        """,
-        (
-            data["company_name"],
-            data["uei"],
-            data["cage_code"],
-            data["primary_naics"],
-            data["secondary_naics"],
-            data["certifications"],
-            data["clearance_level"],
-            data["gsa_schedules"],
-            data["capabilities_summary"],
-            data["differentiators"],
-            float(data["fringe_rate"]),
-            float(data["overhead_rate"]),
-            float(data["ga_rate"]),
-            float(data["target_fee"]),
-            data["location"],
+    with db_conn(commit=True) as conn:
+        ensure_workspace_profile(conn, workspace_id)
+        conn.execute(
+            """
+            UPDATE company_profile SET
+                company_name = ?, uei = ?, cage_code = ?, primary_naics = ?,
+                secondary_naics = ?, certifications = ?, clearance_level = ?,
+                gsa_schedules = ?, capabilities_summary = ?, differentiators = ?,
+                fringe_rate = ?, overhead_rate = ?, ga_rate = ?, target_fee = ?, location = ?
+            WHERE workspace_id = ?
+            """,
+            (
+                data["company_name"],
+                data["uei"],
+                data["cage_code"],
+                data["primary_naics"],
+                data["secondary_naics"],
+                data["certifications"],
+                data["clearance_level"],
+                data["gsa_schedules"],
+                data["capabilities_summary"],
+                data["differentiators"],
+                float(data["fringe_rate"]),
+                float(data["overhead_rate"]),
+                float(data["ga_rate"]),
+                float(data["target_fee"]),
+                data["location"],
+                workspace_id,
+            ),
+        )
+        log_audit_event(
             workspace_id,
-        ),
-    )
-    conn.commit()
-    conn.close()
+            "company_profile_updated",
+            "company_profile",
+            workspace_id,
+            metadata={"company_name": data["company_name"], "primary_naics": data["primary_naics"]},
+            _conn=conn,
+        )
 
 
 def update_visk_avatar_path(avatar_path: str, workspace_id: str = "default") -> None:
-    conn = get_connection()
-    ensure_workspace_profile(conn, workspace_id)
-    conn.execute(
-        "UPDATE company_profile SET visk_avatar_path = ? WHERE workspace_id = ?",
-        (avatar_path, workspace_id),
-    )
-    conn.commit()
-    conn.close()
+    with db_conn(commit=True) as conn:
+        ensure_workspace_profile(conn, workspace_id)
+        conn.execute(
+            "UPDATE company_profile SET visk_avatar_path = ? WHERE workspace_id = ?",
+            (avatar_path, workspace_id),
+        )
+        log_audit_event(
+            workspace_id,
+            "visk_avatar_updated",
+            "company_profile",
+            workspace_id,
+            metadata={"avatar_ref": avatar_path or "default_fallback"},
+            _conn=conn,
+        )
 
 
 def load_opportunities_df(workspace_id: str = "default") -> pd.DataFrame:
-    conn = get_connection()
-    df = pd.read_sql_query(
-        """
-        SELECT o.*,
-               COALESCE(b.pwin_score, 50.0) AS pwin_score,
-               COALESCE(b.recommendation, 'Unscored') AS bid_recommendation
-        FROM opportunities o
-        LEFT JOIN bid_scorecards b ON o.id = b.opportunity_id
-        WHERE o.workspace_id = ?
-        ORDER BY o.golden_hour_days_left ASC, o.estimated_value DESC
-        """,
-        conn,
-        params=(workspace_id,),
-    )
-    conn.close()
-    return df
-
-
-def get_opportunity_by_id(opp_id: int) -> dict[str, Any] | None:
-    conn = get_connection()
-    row = conn.execute("SELECT * FROM opportunities WHERE id = ?", (opp_id,)).fetchone()
-    conn.close()
-    return dict(row) if row else None
-
-
-def update_opportunity_capture_status(opp_id: int, status: str, shaping_actions: str | None = None) -> None:
-    conn = get_connection()
-    if shaping_actions is not None:
-        conn.execute(
-            "UPDATE opportunities SET capture_status = ?, shaping_actions = ? WHERE id = ?",
-            (status, shaping_actions, opp_id),
+    with db_conn() as conn:
+        return pd.read_sql_query(
+            """
+            SELECT o.*,
+                   COALESCE(b.pwin_score, 50.0) AS pwin_score,
+                   COALESCE(b.recommendation, 'Unscored') AS bid_recommendation
+            FROM opportunities o
+            LEFT JOIN bid_scorecards b ON o.id = b.opportunity_id
+            WHERE o.workspace_id = ?
+            ORDER BY o.golden_hour_days_left ASC, o.estimated_value DESC
+            """,
+            conn,
+            params=(workspace_id,),
         )
-    else:
-        conn.execute(
-            "UPDATE opportunities SET capture_status = ? WHERE id = ?",
-            (status, opp_id),
+
+
+def get_opportunity_by_id(opp_id: int, workspace_id: str) -> dict[str, Any] | None:
+    with db_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM opportunities WHERE id = ? AND workspace_id = ?",
+            (int(opp_id), workspace_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def update_opportunity_capture_status(
+    opp_id: int,
+    status: str,
+    shaping_actions: str | None = None,
+    *,
+    workspace_id: str,
+) -> None:
+    with db_conn(commit=True) as conn:
+        _assert_opportunity_owner(conn, opp_id, workspace_id)
+        if shaping_actions is not None:
+            conn.execute(
+                "UPDATE opportunities SET capture_status = ?, shaping_actions = ? WHERE id = ? AND workspace_id = ?",
+                (status, shaping_actions, int(opp_id), workspace_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE opportunities SET capture_status = ? WHERE id = ? AND workspace_id = ?",
+                (status, int(opp_id), workspace_id),
+            )
+        log_audit_event(
+            workspace_id,
+            "capture_status_updated",
+            "opportunity",
+            str(opp_id),
+            metadata={"capture_status": status},
+            _conn=conn,
         )
-    conn.commit()
-    conn.close()
 
 
 def upsert_opportunity(record: dict[str, Any], workspace_id: str = "default") -> int:
-    conn = get_connection()
-    cur = conn.cursor()
-    existing = cur.execute(
-        "SELECT id FROM opportunities WHERE workspace_id = ? AND notice_id = ?",
-        (workspace_id, record["notice_id"]),
-    ).fetchone()
-    if existing:
-        opp_id = int(existing["id"])
-        cur.execute(
+    with db_conn(commit=True) as conn:
+        cur = conn.cursor()
+        existing = cur.execute(
+            "SELECT id FROM opportunities WHERE workspace_id = ? AND notice_id = ?",
+            (workspace_id, record["notice_id"]),
+        ).fetchone()
+        if existing:
+            opp_id = int(existing["id"])
+            cur.execute(
+                """
+                UPDATE opportunities SET
+                    title = ?, agency = ?, sub_agency = ?, notice_type = ?, set_aside = ?,
+                    naics = ?, estimated_value = ?, response_deadline = ?, golden_hour_days_left = ?,
+                    golden_hour_stage = ?, description = ?, source = ?, sam_url = ?
+                WHERE id = ? AND workspace_id = ?
+                """,
+                (
+                    record["title"],
+                    record["agency"],
+                    record.get("sub_agency", ""),
+                    record["notice_type"],
+                    record.get("set_aside", "Unrestricted"),
+                    record.get("naics", "541512"),
+                    float(record.get("estimated_value", 5000000.0)),
+                    record["response_deadline"],
+                    int(record.get("golden_hour_days_left", 21)),
+                    record.get("golden_hour_stage", "Prime Golden Hour"),
+                    record.get("description", ""),
+                    record.get("source", "Manual / Live Sync"),
+                    record.get("sam_url", "https://sam.gov"),
+                    opp_id,
+                    workspace_id,
+                ),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO opportunities (
+                    workspace_id, notice_id, title, agency, sub_agency, notice_type, set_aside, naics, psc,
+                    estimated_value, response_deadline, posted_date, golden_hour_days_left,
+                    golden_hour_stage, capture_status, incumbent_name, incumbent_contract_id,
+                    incumbent_expiration, incumbent_ceiling, incumbent_obligated,
+                    incumbent_vulnerability, clearance_required, contract_vehicle,
+                    co_name, co_email, place_of_performance, description, shaping_actions, source, sam_url
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    workspace_id,
+                    record["notice_id"],
+                    record["title"],
+                    record["agency"],
+                    record.get("sub_agency", ""),
+                    record["notice_type"],
+                    record.get("set_aside", "Total Small Business"),
+                    record.get("naics", "541512"),
+                    record.get("psc", "D302"),
+                    float(record.get("estimated_value", 5000000.0)),
+                    record["response_deadline"],
+                    record.get("posted_date", date.today().isoformat()),
+                    int(record.get("golden_hour_days_left", 21)),
+                    record.get("golden_hour_stage", "Prime Golden Hour"),
+                    record.get("capture_status", "Tracking"),
+                    record.get("incumbent_name", "TBD / New Requirement"),
+                    record.get("incumbent_contract_id", ""),
+                    record.get("incumbent_expiration", ""),
+                    float(record.get("incumbent_ceiling", 0.0)),
+                    float(record.get("incumbent_obligated", 0.0)),
+                    record.get("incumbent_vulnerability", "Needs capture qualification."),
+                    record.get("clearance_required", "Public Trust"),
+                    record.get("contract_vehicle", "Open Market"),
+                    record.get("co_name", "Contracting Officer"),
+                    record.get("co_email", ""),
+                    record.get("place_of_performance", "Remote / DC Metro"),
+                    record.get("description", ""),
+                    record.get("shaping_actions", "Review notice and schedule capture call."),
+                    record.get("source", "Manual Entry"),
+                    record.get("sam_url", "https://sam.gov"),
+                ),
+            )
+            opp_id = int(cur.lastrowid)
+        log_audit_event(
+            workspace_id,
+            "opportunity_upserted",
+            "opportunity",
+            str(opp_id),
+            metadata={"notice_id": record["notice_id"], "source": record.get("source", "Manual Entry")},
+            _conn=conn,
+        )
+        return opp_id
+
+
+def get_bid_scorecard(opp_id: int, workspace_id: str) -> dict[str, Any] | None:
+    with db_conn() as conn:
+        row = conn.execute(
             """
-            UPDATE opportunities SET
-                title = ?, agency = ?, sub_agency = ?, notice_type = ?, set_aside = ?,
-                naics = ?, estimated_value = ?, response_deadline = ?, golden_hour_days_left = ?,
-                golden_hour_stage = ?, description = ?, source = ?, sam_url = ?
-            WHERE id = ?
+            SELECT b.*
+            FROM bid_scorecards b
+            JOIN opportunities o ON o.id = b.opportunity_id
+            WHERE b.opportunity_id = ? AND o.workspace_id = ?
+            """,
+            (int(opp_id), workspace_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def save_bid_scorecard(opp_id: int, scores: dict[str, Any], *, workspace_id: str) -> None:
+    with db_conn(commit=True) as conn:
+        _assert_opportunity_owner(conn, opp_id, workspace_id)
+        conn.execute(
+            """
+            INSERT INTO bid_scorecards (
+                opportunity_id, customer_intimacy, technical_fit, past_performance,
+                incumbent_vulnerability, set_aside_advantage, price_competitiveness,
+                teaming_readiness, proposal_bandwidth, pwin_score, recommendation, rationale, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(opportunity_id) DO UPDATE SET
+                customer_intimacy = excluded.customer_intimacy,
+                technical_fit = excluded.technical_fit,
+                past_performance = excluded.past_performance,
+                incumbent_vulnerability = excluded.incumbent_vulnerability,
+                set_aside_advantage = excluded.set_aside_advantage,
+                price_competitiveness = excluded.price_competitiveness,
+                teaming_readiness = excluded.teaming_readiness,
+                proposal_bandwidth = excluded.proposal_bandwidth,
+                pwin_score = excluded.pwin_score,
+                recommendation = excluded.recommendation,
+                rationale = excluded.rationale,
+                updated_at = CURRENT_TIMESTAMP
             """,
             (
-                record["title"],
-                record["agency"],
-                record.get("sub_agency", ""),
-                record["notice_type"],
-                record.get("set_aside", "Unrestricted"),
-                record.get("naics", "541512"),
-                float(record.get("estimated_value", 5000000.0)),
-                record["response_deadline"],
-                int(record.get("golden_hour_days_left", 21)),
-                record.get("golden_hour_stage", "Prime Golden Hour"),
-                record.get("description", ""),
-                record.get("source", "Manual / Live Sync"),
-                record.get("sam_url", "https://sam.gov"),
-                opp_id,
+                int(opp_id),
+                int(scores["customer_intimacy"]),
+                int(scores["technical_fit"]),
+                int(scores["past_performance"]),
+                int(scores["incumbent_vulnerability"]),
+                int(scores["set_aside_advantage"]),
+                int(scores["price_competitiveness"]),
+                int(scores["teaming_readiness"]),
+                int(scores["proposal_bandwidth"]),
+                float(scores["pwin_score"]),
+                scores["recommendation"],
+                scores.get("rationale", ""),
             ),
         )
-    else:
-        cur.execute(
-            """
-            INSERT INTO opportunities (
-                workspace_id, notice_id, title, agency, sub_agency, notice_type, set_aside, naics, psc,
-                estimated_value, response_deadline, posted_date, golden_hour_days_left,
-                golden_hour_stage, capture_status, incumbent_name, incumbent_contract_id,
-                incumbent_expiration, incumbent_ceiling, incumbent_obligated,
-                incumbent_vulnerability, clearance_required, contract_vehicle,
-                co_name, co_email, place_of_performance, description, shaping_actions, source, sam_url
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                workspace_id,
-                record["notice_id"],
-                record["title"],
-                record["agency"],
-                record.get("sub_agency", ""),
-                record["notice_type"],
-                record.get("set_aside", "Total Small Business"),
-                record.get("naics", "541512"),
-                record.get("psc", "D302"),
-                float(record.get("estimated_value", 5000000.0)),
-                record["response_deadline"],
-                record.get("posted_date", date.today().isoformat()),
-                int(record.get("golden_hour_days_left", 21)),
-                record.get("golden_hour_stage", "Prime Golden Hour"),
-                record.get("capture_status", "Tracking"),
-                record.get("incumbent_name", "TBD / New Requirement"),
-                record.get("incumbent_contract_id", ""),
-                record.get("incumbent_expiration", ""),
-                float(record.get("incumbent_ceiling", 0.0)),
-                float(record.get("incumbent_obligated", 0.0)),
-                record.get("incumbent_vulnerability", "Needs capture qualification."),
-                record.get("clearance_required", "Public Trust"),
-                record.get("contract_vehicle", "Open Market"),
-                record.get("co_name", "Contracting Officer"),
-                record.get("co_email", ""),
-                record.get("place_of_performance", "Remote / DC Metro"),
-                record.get("description", ""),
-                record.get("shaping_actions", "Review notice and schedule capture call."),
-                record.get("source", "Manual Entry"),
-                record.get("sam_url", "https://sam.gov"),
-            ),
+        log_audit_event(
+            workspace_id,
+            "bid_scorecard_saved",
+            "bid_scorecard",
+            str(opp_id),
+            metadata={"pwin_score": float(scores["pwin_score"]), "recommendation": scores["recommendation"]},
+            _conn=conn,
         )
-        opp_id = int(cur.lastrowid)
-    conn.commit()
-    conn.close()
-    return opp_id
 
 
-def get_bid_scorecard(opp_id: int) -> dict[str, Any] | None:
-    conn = get_connection()
-    row = conn.execute(
-        "SELECT * FROM bid_scorecards WHERE opportunity_id = ?", (opp_id,)
-    ).fetchone()
-    conn.close()
-    return dict(row) if row else None
-
-
-def save_bid_scorecard(opp_id: int, scores: dict[str, Any]) -> None:
-    conn = get_connection()
-    conn.execute(
-        """
-        INSERT INTO bid_scorecards (
-            opportunity_id, customer_intimacy, technical_fit, past_performance,
-            incumbent_vulnerability, set_aside_advantage, price_competitiveness,
-            teaming_readiness, proposal_bandwidth, pwin_score, recommendation, rationale, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(opportunity_id) DO UPDATE SET
-            customer_intimacy = excluded.customer_intimacy,
-            technical_fit = excluded.technical_fit,
-            past_performance = excluded.past_performance,
-            incumbent_vulnerability = excluded.incumbent_vulnerability,
-            set_aside_advantage = excluded.set_aside_advantage,
-            price_competitiveness = excluded.price_competitiveness,
-            teaming_readiness = excluded.teaming_readiness,
-            proposal_bandwidth = excluded.proposal_bandwidth,
-            pwin_score = excluded.pwin_score,
-            recommendation = excluded.recommendation,
-            rationale = excluded.rationale,
-            updated_at = CURRENT_TIMESTAMP
-        """,
-        (
-            opp_id,
-            int(scores["customer_intimacy"]),
-            int(scores["technical_fit"]),
-            int(scores["past_performance"]),
-            int(scores["incumbent_vulnerability"]),
-            int(scores["set_aside_advantage"]),
-            int(scores["price_competitiveness"]),
-            int(scores["teaming_readiness"]),
-            int(scores["proposal_bandwidth"]),
-            float(scores["pwin_score"]),
-            scores["recommendation"],
-            scores.get("rationale", ""),
-        ),
-    )
-    conn.commit()
-    conn.close()
-
-
-def load_pricing_lines_df(opp_id: int) -> pd.DataFrame:
-    conn = get_connection()
-    df = pd.read_sql_query(
-        "SELECT lcat, fte, annual_hours, base_hourly_rate, role_owner FROM pricing_lines WHERE opportunity_id = ?",
-        conn,
-        params=(opp_id,),
-    )
-    conn.close()
+def load_pricing_lines_df(opp_id: int, workspace_id: str) -> pd.DataFrame:
+    with db_conn() as conn:
+        owned = conn.execute(
+            "SELECT 1 FROM opportunities WHERE id = ? AND workspace_id = ?",
+            (int(opp_id), workspace_id),
+        ).fetchone()
+        if owned is None:
+            return pd.DataFrame(columns=["lcat", "fte", "annual_hours", "base_hourly_rate", "role_owner"])
+        df = pd.read_sql_query(
+            "SELECT lcat, fte, annual_hours, base_hourly_rate, role_owner FROM pricing_lines WHERE opportunity_id = ?",
+            conn,
+            params=(int(opp_id),),
+        )
     if df.empty:
         return pd.DataFrame(
             [
@@ -1215,146 +1482,162 @@ def load_pricing_lines_df(opp_id: int) -> pd.DataFrame:
     return df
 
 
-def save_pricing_lines(opp_id: int, df: pd.DataFrame) -> None:
-    conn = get_connection()
-    conn.execute("DELETE FROM pricing_lines WHERE opportunity_id = ?", (opp_id,))
-    rows = []
-    for _, r in df.iterrows():
-        lcat = str(r.get("lcat", "")).strip()
-        if not lcat:
-            continue
-        rows.append(
-            (
-                opp_id,
-                lcat,
-                float(r.get("fte", 1.0) or 0.0),
-                int(r.get("annual_hours", 1920) or 1920),
-                float(r.get("base_hourly_rate", 70.0) or 0.0),
-                str(r.get("role_owner", "Prime") or "Prime"),
+def save_pricing_lines(opp_id: int, df: pd.DataFrame, *, workspace_id: str) -> None:
+    with db_conn(commit=True) as conn:
+        _assert_opportunity_owner(conn, opp_id, workspace_id)
+        conn.execute("DELETE FROM pricing_lines WHERE opportunity_id = ?", (int(opp_id),))
+        rows = []
+        for _, r in df.iterrows():
+            lcat = str(r.get("lcat", "")).strip()
+            if not lcat:
+                continue
+            rows.append(
+                (
+                    int(opp_id),
+                    lcat,
+                    float(r.get("fte", 1.0) or 0.0),
+                    int(r.get("annual_hours", 1920) or 1920),
+                    float(r.get("base_hourly_rate", 70.0) or 0.0),
+                    str(r.get("role_owner", "Prime") or "Prime"),
+                )
             )
-        )
-    if rows:
-        conn.executemany(
-            "INSERT INTO pricing_lines (opportunity_id, lcat, fte, annual_hours, base_hourly_rate, role_owner) VALUES (?, ?, ?, ?, ?, ?)",
-            rows,
-        )
-    conn.commit()
-    conn.close()
-
-
-def load_compliance_df(opp_id: int) -> pd.DataFrame:
-    conn = get_connection()
-    df = pd.read_sql_query(
-        """
-        SELECT req_id, section, category, requirement_text, source_citation,
-               volume, owner, status, risk_level, compliance_notes
-        FROM compliance_items
-        WHERE opportunity_id = ?
-        ORDER BY id ASC
-        """,
-        conn,
-        params=(opp_id,),
-    )
-    conn.close()
-    return df
-
-
-def replace_compliance_items(opp_id: int, df: pd.DataFrame) -> None:
-    conn = get_connection()
-    conn.execute("DELETE FROM compliance_items WHERE opportunity_id = ?", (opp_id,))
-    rows = []
-    for _, r in df.iterrows():
-        req_text = str(r.get("requirement_text", "")).strip()
-        if not req_text:
-            continue
-        rows.append(
-            (
-                opp_id,
-                str(r.get("req_id", "REQ")),
-                str(r.get("section", "Section C / PWS")),
-                str(r.get("category", "Mandatory Requirement")),
-                req_text,
-                str(r.get("source_citation", "")),
-                str(r.get("volume", "Vol I - Technical")),
-                str(r.get("owner", "Capture Lead")),
-                str(r.get("status", "Not Started")),
-                str(r.get("risk_level", "Medium")),
-                str(r.get("compliance_notes", "")),
+        if rows:
+            conn.executemany(
+                "INSERT INTO pricing_lines (opportunity_id, lcat, fte, annual_hours, base_hourly_rate, role_owner) VALUES (?, ?, ?, ?, ?, ?)",
+                rows,
             )
+        log_audit_event(
+            workspace_id,
+            "pricing_lines_saved",
+            "pricing_lines",
+            str(opp_id),
+            metadata={"row_count": len(rows)},
+            _conn=conn,
         )
-    if rows:
-        conn.executemany(
+
+
+def load_compliance_df(opp_id: int, workspace_id: str) -> pd.DataFrame:
+    with db_conn() as conn:
+        return pd.read_sql_query(
             """
-            INSERT INTO compliance_items (
-                opportunity_id, req_id, section, category, requirement_text,
-                source_citation, volume, owner, status, risk_level, compliance_notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            SELECT c.req_id, c.section, c.category, c.requirement_text, c.source_citation,
+                   c.volume, c.owner, c.status, c.risk_level, c.compliance_notes
+            FROM compliance_items c
+            JOIN opportunities o ON o.id = c.opportunity_id
+            WHERE c.opportunity_id = ? AND o.workspace_id = ?
+            ORDER BY c.id ASC
             """,
-            rows,
+            conn,
+            params=(int(opp_id), workspace_id),
         )
-    conn.commit()
-    conn.close()
+
+
+def replace_compliance_items(opp_id: int, df: pd.DataFrame, *, workspace_id: str) -> None:
+    with db_conn(commit=True) as conn:
+        _assert_opportunity_owner(conn, opp_id, workspace_id)
+        conn.execute("DELETE FROM compliance_items WHERE opportunity_id = ?", (int(opp_id),))
+        rows = []
+        for _, r in df.iterrows():
+            req_text = str(r.get("requirement_text", "")).strip()
+            if not req_text:
+                continue
+            rows.append(
+                (
+                    int(opp_id),
+                    str(r.get("req_id", "REQ")),
+                    str(r.get("section", "Section C / PWS")),
+                    str(r.get("category", "Mandatory Requirement")),
+                    req_text,
+                    str(r.get("source_citation", "")),
+                    str(r.get("volume", "Vol I - Technical")),
+                    str(r.get("owner", "Capture Lead")),
+                    str(r.get("status", "Not Started")),
+                    str(r.get("risk_level", "Medium")),
+                    str(r.get("compliance_notes", "")),
+                )
+            )
+        if rows:
+            conn.executemany(
+                """
+                INSERT INTO compliance_items (
+                    opportunity_id, req_id, section, category, requirement_text,
+                    source_citation, volume, owner, status, risk_level, compliance_notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        log_audit_event(
+            workspace_id,
+            "compliance_matrix_saved",
+            "compliance_items",
+            str(opp_id),
+            metadata={"item_count": len(rows)},
+            _conn=conn,
+        )
 
 
 def load_teaming_partners_df(workspace_id: str = "default") -> pd.DataFrame:
-    conn = get_connection()
-    df = pd.read_sql_query(
-        "SELECT * FROM teaming_partners WHERE workspace_id = ? ORDER BY cpars_avg DESC, past_awards_m DESC",
-        conn,
-        params=(workspace_id,),
-    )
-    conn.close()
-    return df
+    with db_conn() as conn:
+        return pd.read_sql_query(
+            "SELECT * FROM teaming_partners WHERE workspace_id = ? ORDER BY cpars_avg DESC, past_awards_m DESC",
+            conn,
+            params=(workspace_id,),
+        )
 
 
 def add_teaming_partner(data: dict[str, Any], workspace_id: str = "default") -> None:
-    conn = get_connection()
-    conn.execute(
-        """
-        INSERT INTO teaming_partners (
-            workspace_id, company_name, uei, role_preference, certifications, primary_naics,
-            secondary_naics, clearance_level, agency_experience, past_awards_m,
-            cpars_avg, location, core_capabilities, contact_name, contact_email
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
+    with db_conn(commit=True) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO teaming_partners (
+                workspace_id, company_name, uei, role_preference, certifications, primary_naics,
+                secondary_naics, clearance_level, agency_experience, past_awards_m,
+                cpars_avg, location, core_capabilities, contact_name, contact_email
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                workspace_id,
+                data["company_name"],
+                data["uei"],
+                data["role_preference"],
+                data["certifications"],
+                data["primary_naics"],
+                data["secondary_naics"],
+                data["clearance_level"],
+                data["agency_experience"],
+                float(data["past_awards_m"]),
+                float(data["cpars_avg"]),
+                data["location"],
+                data["core_capabilities"],
+                data["contact_name"],
+                data["contact_email"],
+            ),
+        )
+        log_audit_event(
             workspace_id,
-            data["company_name"],
-            data["uei"],
-            data["role_preference"],
-            data["certifications"],
-            data["primary_naics"],
-            data["secondary_naics"],
-            data["clearance_level"],
-            data["agency_experience"],
-            float(data["past_awards_m"]),
-            float(data["cpars_avg"]),
-            data["location"],
-            data["core_capabilities"],
-            data["contact_name"],
-            data["contact_email"],
-        ),
-    )
-    conn.commit()
-    conn.close()
+            "teaming_partner_added",
+            "teaming_partner",
+            str(cur.lastrowid),
+            metadata={"company_name": data["company_name"]},
+            _conn=conn,
+        )
 
 
-def load_teaming_deals_df(opp_id: int) -> pd.DataFrame:
-    conn = get_connection()
-    df = pd.read_sql_query(
-        """
-        SELECT d.id, d.partner_id, p.company_name, p.certifications, p.clearance_level,
-               d.proposed_role, d.workshare_pct, d.nda_status, d.ta_status, d.notes
-        FROM teaming_deals d
-        JOIN teaming_partners p ON d.partner_id = p.id
-        WHERE d.opportunity_id = ?
-        ORDER BY d.workshare_pct DESC
-        """,
-        conn,
-        params=(opp_id,),
-    )
-    conn.close()
-    return df
+def load_teaming_deals_df(opp_id: int, workspace_id: str) -> pd.DataFrame:
+    with db_conn() as conn:
+        return pd.read_sql_query(
+            """
+            SELECT d.id, d.partner_id, p.company_name, p.certifications, p.clearance_level,
+                   d.proposed_role, d.workshare_pct, d.nda_status, d.ta_status, d.notes
+            FROM teaming_deals d
+            JOIN opportunities o ON d.opportunity_id = o.id
+            JOIN teaming_partners p ON d.partner_id = p.id
+            WHERE d.opportunity_id = ? AND o.workspace_id = ? AND p.workspace_id = ?
+            ORDER BY d.workshare_pct DESC
+            """,
+            conn,
+            params=(int(opp_id), workspace_id, workspace_id),
+        )
 
 
 def upsert_teaming_deal(
@@ -1365,132 +1648,192 @@ def upsert_teaming_deal(
     nda_status: str,
     ta_status: str,
     notes: str,
+    *,
+    workspace_id: str,
 ) -> None:
-    conn = get_connection()
-    existing = conn.execute(
-        "SELECT id FROM teaming_deals WHERE opportunity_id = ? AND partner_id = ?",
-        (opp_id, partner_id),
-    ).fetchone()
-    if existing:
-        conn.execute(
+    with db_conn(commit=True) as conn:
+        _assert_opportunity_owner(conn, opp_id, workspace_id)
+        _assert_partner_owner(conn, partner_id, workspace_id)
+        existing = conn.execute(
+            "SELECT id FROM teaming_deals WHERE opportunity_id = ? AND partner_id = ?",
+            (int(opp_id), int(partner_id)),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE teaming_deals
+                SET proposed_role = ?, workshare_pct = ?, nda_status = ?, ta_status = ?, notes = ?
+                WHERE id = ?
+                """,
+                (proposed_role, workshare_pct, nda_status, ta_status, notes, existing["id"]),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO teaming_deals (opportunity_id, partner_id, proposed_role, workshare_pct, nda_status, ta_status, notes)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (int(opp_id), int(partner_id), proposed_role, workshare_pct, nda_status, ta_status, notes),
+            )
+        log_audit_event(
+            workspace_id,
+            "teaming_deal_upserted",
+            "teaming_deal",
+            f"{opp_id}:{partner_id}",
+            metadata={"workshare_pct": float(workshare_pct), "nda_status": nda_status, "ta_status": ta_status},
+            _conn=conn,
+        )
+
+
+def delete_teaming_deal(deal_id: int, *, workspace_id: str) -> bool:
+    with db_conn(commit=True) as conn:
+        cur = conn.execute(
             """
-            UPDATE teaming_deals
-            SET proposed_role = ?, workshare_pct = ?, nda_status = ?, ta_status = ?, notes = ?
+            DELETE FROM teaming_deals
             WHERE id = ?
+              AND opportunity_id IN (SELECT id FROM opportunities WHERE workspace_id = ?)
             """,
-            (proposed_role, workshare_pct, nda_status, ta_status, notes, existing["id"]),
+            (int(deal_id), workspace_id),
         )
-    else:
-        conn.execute(
-            """
-            INSERT INTO teaming_deals (opportunity_id, partner_id, proposed_role, workshare_pct, nda_status, ta_status, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (opp_id, partner_id, proposed_role, workshare_pct, nda_status, ta_status, notes),
+        deleted = cur.rowcount > 0
+        if not deleted:
+            raise PermissionError(f"Teaming deal {deal_id} does not belong to workspace '{workspace_id}'.")
+        log_audit_event(
+            workspace_id,
+            "teaming_deal_deleted",
+            "teaming_deal",
+            str(deal_id),
+            _conn=conn,
         )
-    conn.commit()
-    conn.close()
-
-
-def delete_teaming_deal(deal_id: int) -> None:
-    conn = get_connection()
-    conn.execute("DELETE FROM teaming_deals WHERE id = ?", (deal_id,))
-    conn.commit()
-    conn.close()
+        return True
 
 
 def load_past_performance_df(workspace_id: str = "default") -> pd.DataFrame:
-    conn = get_connection()
-    df = pd.read_sql_query(
-        "SELECT * FROM past_performance WHERE workspace_id = ? ORDER BY contract_value DESC",
-        conn,
-        params=(workspace_id,),
-    )
-    conn.close()
-    return df
+    with db_conn() as conn:
+        return pd.read_sql_query(
+            "SELECT * FROM past_performance WHERE workspace_id = ? ORDER BY contract_value DESC",
+            conn,
+            params=(workspace_id,),
+        )
 
 
 def add_past_performance(data: dict[str, Any], workspace_id: str = "default") -> None:
-    conn = get_connection()
-    conn.execute(
-        """
-        INSERT INTO past_performance (
-            workspace_id, contract_number, project_title, agency, role, naics, contract_value,
-            period_of_performance, cpars_rating, capabilities_tags,
-            quantified_outcomes, reference_contact
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
+    with db_conn(commit=True) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO past_performance (
+                workspace_id, contract_number, project_title, agency, role, naics, contract_value,
+                period_of_performance, cpars_rating, capabilities_tags,
+                quantified_outcomes, reference_contact
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                workspace_id,
+                data["contract_number"],
+                data["project_title"],
+                data["agency"],
+                data["role"],
+                data["naics"],
+                float(data["contract_value"]),
+                data["period_of_performance"],
+                data["cpars_rating"],
+                data["capabilities_tags"],
+                data["quantified_outcomes"],
+                data["reference_contact"],
+            ),
+        )
+        log_audit_event(
             workspace_id,
-            data["contract_number"],
-            data["project_title"],
-            data["agency"],
-            data["role"],
-            data["naics"],
-            float(data["contract_value"]),
-            data["period_of_performance"],
-            data["cpars_rating"],
-            data["capabilities_tags"],
-            data["quantified_outcomes"],
-            data["reference_contact"],
-        ),
-    )
-    conn.commit()
-    conn.close()
+            "past_performance_added",
+            "past_performance",
+            str(cur.lastrowid),
+            metadata={"contract_number": data["contract_number"]},
+            _conn=conn,
+        )
 
 
-def load_proposal_drafts(opp_id: int) -> list[dict[str, Any]]:
-    conn = get_connection()
-    rows = conn.execute(
-        "SELECT * FROM proposal_drafts WHERE opportunity_id = ? ORDER BY updated_at DESC",
-        (opp_id,),
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+def load_proposal_drafts(opp_id: int, workspace_id: str) -> list[dict[str, Any]]:
+    with db_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT d.*
+            FROM proposal_drafts d
+            JOIN opportunities o ON o.id = d.opportunity_id
+            WHERE d.opportunity_id = ? AND o.workspace_id = ?
+            ORDER BY d.updated_at DESC
+            """,
+            (int(opp_id), workspace_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_saved_proposal_draft(opp_id: int, section_name: str, workspace_id: str) -> dict[str, Any] | None:
+    with db_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT d.*
+            FROM proposal_drafts d
+            JOIN opportunities o ON o.id = d.opportunity_id
+            WHERE d.opportunity_id = ? AND d.section_name = ? AND o.workspace_id = ?
+            """,
+            (int(opp_id), section_name, workspace_id),
+        ).fetchone()
+        return dict(row) if row else None
 
 
 def save_proposal_draft(
-    opp_id: int, section_name: str, win_themes: list[str], draft_markdown: str, status: str
-) -> None:
-    conn = get_connection()
-    existing = conn.execute(
-        "SELECT id FROM proposal_drafts WHERE opportunity_id = ? AND section_name = ?",
-        (opp_id, section_name),
-    ).fetchone()
-    themes_json = json.dumps(win_themes)
-    if existing:
-        conn.execute(
-            """
-            UPDATE proposal_drafts
-            SET win_themes = ?, draft_markdown = ?, status = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (themes_json, draft_markdown, status, existing["id"]),
+    opp_id: int,
+    section_name: str,
+    win_themes: list[str],
+    draft_markdown: str,
+    status: str,
+    *,
+    workspace_id: str,
+) -> dict[str, str]:
+    with db_conn(commit=True) as conn:
+        _assert_opportunity_owner(conn, opp_id, workspace_id)
+        existing = conn.execute(
+            "SELECT id FROM proposal_drafts WHERE opportunity_id = ? AND section_name = ?",
+            (int(opp_id), section_name),
+        ).fetchone()
+        themes_json = json.dumps(win_themes)
+        if existing:
+            conn.execute(
+                """
+                UPDATE proposal_drafts
+                SET win_themes = ?, draft_markdown = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (themes_json, draft_markdown, status, existing["id"]),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO proposal_drafts (opportunity_id, section_name, win_themes, draft_markdown, status)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (int(opp_id), section_name, themes_json, draft_markdown, status),
+            )
+        return log_audit_event(
+            workspace_id,
+            "proposal_draft_saved",
+            "proposal_draft",
+            f"{opp_id}:{section_name}",
+            artifact_bytes=draft_markdown.encode("utf-8"),
+            metadata={"section_name": section_name, "status": status},
+            _conn=conn,
         )
-    else:
-        conn.execute(
-            """
-            INSERT INTO proposal_drafts (opportunity_id, section_name, win_themes, draft_markdown, status)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (opp_id, section_name, themes_json, draft_markdown, status),
-        )
-    conn.commit()
-    conn.close()
 
 
 def load_agency_spend_df(agency: str | None = None) -> pd.DataFrame:
-    conn = get_connection()
-    if agency:
-        df = pd.read_sql_query(
-            "SELECT * FROM agency_spend_history WHERE agency = ? ORDER BY fiscal_year ASC",
-            conn,
-            params=(agency,),
-        )
-    else:
-        df = pd.read_sql_query(
+    with db_conn() as conn:
+        if agency:
+            return pd.read_sql_query(
+                "SELECT * FROM agency_spend_history WHERE agency = ? ORDER BY fiscal_year ASC",
+                conn,
+                params=(agency,),
+            )
+        return pd.read_sql_query(
             "SELECT * FROM agency_spend_history ORDER BY agency ASC, fiscal_year ASC",
             conn,
         )
-    conn.close()
-    return df

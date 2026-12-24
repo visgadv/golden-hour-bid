@@ -11,6 +11,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN mkdir -p /data/ghb_assets
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 

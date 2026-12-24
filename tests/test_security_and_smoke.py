@@ -1,0 +1,388 @@
+"""Automated security, workspace-isolation, audit-chain, watermark, and AppTest smoke suite for Golden Hour Bid."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import io
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pandas as pd
+import requests
+from PIL import Image
+from pypdf import PdfReader
+
+GHB_ROOT = Path(__file__).resolve().parent.parent
+if str(GHB_ROOT) not in sys.path:
+    sys.path.insert(0, str(GHB_ROOT))
+
+
+def _make_png_bytes(color: tuple[int, int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="ghb_test_")
+        self.tmp_path = Path(self._tmp.name)
+        self.db_path = self.tmp_path / "test_ghb.db"
+        self.assets_dir = self.tmp_path / "assets"
+        self._orig_cwd = os.getcwd()
+        self._orig_env = os.environ.copy()
+
+        os.environ["GHB_DB_PATH"] = str(self.db_path)
+        os.environ["GHB_ASSETS_DIR"] = str(self.assets_dir)
+        os.environ["GHB_ALLOW_DEMO_MODE"] = "true"
+        for k in ("GHB_WORKSPACE_KEYS", "GHB_ACCESS_KEY", "GHB_ENV", "RAILWAY_ENVIRONMENT", "RAILWAY_PROJECT_ID"):
+            os.environ.pop(k, None)
+        os.chdir(GHB_ROOT)
+
+        from core import db
+
+        db.init_db("default")
+
+    def tearDown(self) -> None:
+        os.chdir(self._orig_cwd)
+        os.environ.clear()
+        os.environ.update(self._orig_env)
+        self._tmp.cleanup()
+
+    # -----------------------------------------------------------------------
+    # 1. Multi-Tenant SQLite Isolation (IDOR Prevention)
+    # -----------------------------------------------------------------------
+    def test_multi_tenant_idor_blocked_on_all_child_tables(self) -> None:
+        from core import db
+
+        db.seed_workspace_sample_bids("ws_alpha", reset_existing=True)
+        db.seed_workspace_sample_bids("ws_beta", reset_existing=True)
+
+        alpha_opps = db.load_opportunities_df("ws_alpha")
+        beta_opps = db.load_opportunities_df("ws_beta")
+        alpha_partners = db.load_teaming_partners_df("ws_alpha")
+        beta_partners = db.load_teaming_partners_df("ws_beta")
+
+        alpha_opp_id = int(alpha_opps.iloc[0]["id"])
+        beta_opp_id = int(beta_opps.iloc[0]["id"])
+        alpha_partner_id = int(alpha_partners.iloc[0]["id"])
+        beta_partner_id = int(beta_partners.iloc[0]["id"])
+
+        # Seed child records inside ws_alpha
+        db.save_bid_scorecard(
+            alpha_opp_id,
+            {
+                "customer_intimacy": 5,
+                "technical_fit": 4,
+                "past_performance": 4,
+                "incumbent_vulnerability": 4,
+                "set_aside_advantage": 5,
+                "price_competitiveness": 4,
+                "teaming_readiness": 4,
+                "proposal_bandwidth": 4,
+                "pwin_score": 81.2,
+                "recommendation": "Strong Go",
+                "rationale": "Alpha internal rationale",
+            },
+            workspace_id="ws_alpha",
+        )
+        db.save_pricing_lines(
+            alpha_opp_id,
+            pd.DataFrame([{"lcat": "Alpha Architect", "fte": 2.0, "annual_hours": 1920, "base_hourly_rate": 110.0, "role_owner": "Prime"}]),
+            workspace_id="ws_alpha",
+        )
+        db.replace_compliance_items(
+            alpha_opp_id,
+            pd.DataFrame([{"req_id": "C-1", "section": "Section C / PWS", "requirement_text": "Alpha secret req"}]),
+            workspace_id="ws_alpha",
+        )
+        db.upsert_teaming_deal(
+            alpha_opp_id, alpha_partner_id, "Subcontractor", 25.0, "Executed", "Executed", "Alpha deal", workspace_id="ws_alpha"
+        )
+        alpha_deals = db.load_teaming_deals_df(alpha_opp_id, workspace_id="ws_alpha")
+        alpha_deal_id = int(alpha_deals.iloc[0]["id"])
+
+        db.save_proposal_draft(
+            alpha_opp_id, "Exec Summary", ["Theme A"], "Confidential alpha narrative", "Final Ready", workspace_id="ws_alpha"
+        )
+
+        # Cross-workspace READS from ws_beta must return None / empty
+        self.assertIsNone(db.get_opportunity_by_id(alpha_opp_id, workspace_id="ws_beta"))
+        self.assertIsNone(db.get_bid_scorecard(alpha_opp_id, workspace_id="ws_beta"))
+        self.assertTrue(db.load_pricing_lines_df(alpha_opp_id, workspace_id="ws_beta").empty)
+        self.assertTrue(db.load_compliance_df(alpha_opp_id, workspace_id="ws_beta").empty)
+        self.assertTrue(db.load_teaming_deals_df(alpha_opp_id, workspace_id="ws_beta").empty)
+        self.assertEqual(db.load_proposal_drafts(alpha_opp_id, workspace_id="ws_beta"), [])
+        self.assertIsNone(db.get_saved_proposal_draft(alpha_opp_id, "Exec Summary", workspace_id="ws_beta"))
+
+        # Cross-workspace WRITES from ws_beta must raise PermissionError
+        with self.assertRaises(PermissionError):
+            db.update_opportunity_capture_status(alpha_opp_id, "No-Bid", "Hijacked", workspace_id="ws_beta")
+        with self.assertRaises(PermissionError):
+            db.save_bid_scorecard(
+                alpha_opp_id,
+                {
+                    "customer_intimacy": 1,
+                    "technical_fit": 1,
+                    "past_performance": 1,
+                    "incumbent_vulnerability": 1,
+                    "set_aside_advantage": 1,
+                    "price_competitiveness": 1,
+                    "teaming_readiness": 1,
+                    "proposal_bandwidth": 1,
+                    "pwin_score": 10.0,
+                    "recommendation": "No-Bid",
+                },
+                workspace_id="ws_beta",
+            )
+        with self.assertRaises(PermissionError):
+            db.save_pricing_lines(alpha_opp_id, pd.DataFrame(), workspace_id="ws_beta")
+        with self.assertRaises(PermissionError):
+            db.replace_compliance_items(alpha_opp_id, pd.DataFrame(), workspace_id="ws_beta")
+        with self.assertRaises(PermissionError):
+            db.upsert_teaming_deal(alpha_opp_id, beta_partner_id, "Sub", 10.0, "Sent", "Drafted", "", workspace_id="ws_beta")
+        with self.assertRaises(PermissionError):
+            db.upsert_teaming_deal(beta_opp_id, alpha_partner_id, "Sub", 10.0, "Sent", "Drafted", "", workspace_id="ws_beta")
+        with self.assertRaises(PermissionError):
+            db.delete_teaming_deal(alpha_deal_id, workspace_id="ws_beta")
+        with self.assertRaises(PermissionError):
+            db.save_proposal_draft(alpha_opp_id, "Exec Summary", [], "Tampered", "Final Ready", workspace_id="ws_beta")
+
+        # Confirm ws_alpha data stayed completely intact
+        self.assertEqual(db.get_bid_scorecard(alpha_opp_id, workspace_id="ws_alpha")["pwin_score"], 81.2)
+        self.assertEqual(len(db.load_teaming_deals_df(alpha_opp_id, workspace_id="ws_alpha")), 1)
+        self.assertEqual(
+            db.get_saved_proposal_draft(alpha_opp_id, "Exec Summary", workspace_id="ws_alpha")["draft_markdown"],
+            "Confidential alpha narrative",
+        )
+
+    # -----------------------------------------------------------------------
+    # 2. Deterministic Hash-Chained Audit Log & WAL Concurrency
+    # -----------------------------------------------------------------------
+    def test_deterministic_audit_hash_chain_and_tamper_detection(self) -> None:
+        from core import db
+
+        diag = db.get_db_diagnostics()
+        self.assertEqual(diag["journal_mode"], "WAL")
+
+        r1 = db.log_audit_event("ws_audit", "export_pdf", "proposal_draft", "1:Exec", artifact_bytes=b"pdf-bytes-1")
+        r2 = db.log_audit_event("ws_audit", "export_ics", "opportunity", "1", artifact_bytes=b"ics-bytes-2")
+        db.log_audit_event("ws_other", "export_csv", "compliance_matrix", "2", artifact_bytes=b"csv-bytes")
+
+        self.assertEqual(r1["prev_hash"], "GENESIS")
+        self.assertEqual(r2["prev_hash"], r1["event_hash"])
+        self.assertEqual(len(r1["artifact_sha256"]), 64)
+
+        df_audit = db.load_audit_logs_df("ws_audit")
+        df_other = db.load_audit_logs_df("ws_other")
+        self.assertEqual(len(df_audit), 2)
+        self.assertEqual(len(df_other), 1)
+
+        ok, count, _ = db.verify_audit_chain("ws_audit")
+        self.assertTrue(ok)
+        self.assertEqual(count, 2)
+
+        # Concurrent appends under WAL mode must preserve an unbroken hash chain
+        def _write(i: int):
+            return db.log_audit_event("ws_concurrent", "export_pdf", "proposal", str(i), artifact_bytes=f"doc-{i}".encode())
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(_write, range(12)))
+
+        ok_c, count_c, _ = db.verify_audit_chain("ws_concurrent")
+        self.assertTrue(ok_c)
+        self.assertEqual(count_c, 12)
+
+        # Tampering a stored row must break deterministic verification
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute(
+            "UPDATE audit_logs SET action = 'tampered_action' WHERE workspace_id = 'ws_audit' AND id = ?",
+            (int(df_audit["id"].min()),),
+        )
+        conn.commit()
+        conn.close()
+
+        ok_after, _, msg = db.verify_audit_chain("ws_audit")
+        self.assertFalse(ok_after)
+        self.assertIn("Hash mismatch", msg)
+
+    # -----------------------------------------------------------------------
+    # 3. Per-Workspace Visk Avatar Isolation
+    # -----------------------------------------------------------------------
+    def test_visk_avatar_per_workspace_isolation(self) -> None:
+        from core import visk_assets
+
+        ref_a, err_a = visk_assets.save_validated_visk_avatar(_make_png_bytes((255, 0, 0)), "red.png", "acme-1")
+        ref_b, err_b = visk_assets.save_validated_visk_avatar(_make_png_bytes((0, 0, 255)), "blue.png", "acme_1")
+        self.assertIsNone(err_a)
+        self.assertIsNone(err_b)
+        self.assertNotEqual(ref_a, ref_b)
+
+        path_a = visk_assets.resolve_visk_avatar_file(ref_a, workspace_id="acme-1")
+        path_b = visk_assets.resolve_visk_avatar_file(ref_b, workspace_id="acme_1")
+        self.assertNotEqual(path_a, path_b)
+        self.assertNotEqual(path_a.read_bytes(), path_b.read_bytes())
+
+        fallback = visk_assets.resolve_visk_avatar_file(ref_a, workspace_id="intruder_ws")
+        self.assertEqual(fallback.name, "visk_default.png")
+
+    # -----------------------------------------------------------------------
+    # 4. Watermarking Gating, SHA-256 Digest & .ics Exports
+    # -----------------------------------------------------------------------
+    def test_pdf_and_markdown_watermark_require_server_verified_approval(self) -> None:
+        from core import db, ics_export, proposal_engine
+
+        opp = db.load_opportunities_df("default").iloc[0].to_dict()
+        company = db.get_company_profile("default")
+        pp = db.load_past_performance_df("default")
+
+        # Client dropdown saying Final Ready without approved_verified=True MUST keep DRAFT watermark
+        unverified_pdf = proposal_engine.build_capability_pdf_bytes(
+            company,
+            opp,
+            pp,
+            "# Narrative\nDraft body",
+            workspace_id="default",
+            draft_status="Final Ready",
+            approved_verified=False,
+            audit_id="GHB-000001",
+        )
+        unverified_text = "\n".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(unverified_pdf)).pages)
+        self.assertIn("DRAFT — UNAPPROVED", unverified_text)
+        self.assertIn("SHA256:", unverified_text)
+        self.assertIn("GHB-000001", unverified_text)
+
+        # Only when approved_verified=True AND Final Ready is the diagonal DRAFT watermark omitted
+        verified_pdf = proposal_engine.build_capability_pdf_bytes(
+            company,
+            opp,
+            pp,
+            "# Narrative\nFinal body",
+            workspace_id="default",
+            draft_status="Final Ready",
+            approved_verified=True,
+            audit_id="GHB-000002",
+        )
+        verified_text = "\n".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(verified_pdf)).pages)
+        self.assertNotIn("DRAFT —", verified_text)
+        self.assertIn("APPROVED / FINAL", verified_text)
+        self.assertIn("GHB-000002", verified_text)
+
+        md_draft = proposal_engine.build_watermarked_markdown(
+            "Hello proposal",
+            workspace_id="default",
+            solicitation_id=opp["notice_id"],
+            draft_status="Final Ready",
+            approved_verified=False,
+        ).decode("utf-8")
+        self.assertIn("DRAFT — UNAPPROVED", md_draft)
+        self.assertIn("Content-SHA256:", md_draft)
+
+        ics_bytes = ics_export.build_opportunity_ics([opp], workspace_id="default")
+        self.assertIn(b"TRIGGER:-PT48H", ics_bytes)
+        self.assertIn(b"TRIGGER:-PT24H", ics_bytes)
+
+    # -----------------------------------------------------------------------
+    # 5. SAM.gov API Key Redaction & Estimated Value Parsing
+    # -----------------------------------------------------------------------
+    def test_sam_api_key_redacted_and_award_amount_parsed(self) -> None:
+        from core import govcon_apis
+
+        secret = "SAM_SUPER_SECRET_TOKEN_98765"
+        with patch("core.govcon_apis.requests.get") as mock_get:
+            mock_get.side_effect = requests.ConnectionError(
+                f"HTTPSConnectionPool: Failed for https://api.sam.gov/opportunities/v2/search?api_key={secret}&ncode=541512"
+            )
+            rows, err = govcon_apis.fetch_sam_opportunities(secret, "541512")
+            self.assertEqual(rows, [])
+            self.assertIsNotNone(err)
+            self.assertNotIn(secret, err or "")
+            self.assertIn("[REDACTED]", err or "")
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "opportunitiesData": [
+                {
+                    "solicitationNumber": "VA-99",
+                    "title": "Test Award",
+                    "fullParentPathName": "VA.OIT",
+                    "type": "r",
+                    "award": {"amount": "4250000"},
+                }
+            ]
+        }
+        with patch("core.govcon_apis.requests.get", return_value=mock_resp):
+            rows, err = govcon_apis.fetch_sam_opportunities(secret, "541512")
+            self.assertIsNone(err)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["estimated_value"], 4250000.0)
+
+    # -----------------------------------------------------------------------
+    # 6. Auth Fail-Closed in Production & Auth Unlock Audit Trail
+    # -----------------------------------------------------------------------
+    def test_apptest_prod_fail_closed_when_keys_missing(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        os.environ["GHB_ENV"] = "production"
+        os.environ["GHB_ALLOW_DEMO_MODE"] = "false"
+        at = AppTest.from_file(str(GHB_ROOT / "streamlit_app.py"), default_timeout=20).run()
+        self.assertFalse(at.exception, str(at.exception))
+        self.assertEqual(len(at.error), 1)
+        self.assertIn("GHB_WORKSPACE_KEYS", at.error[0].value)
+
+    def test_apptest_auth_gate_unlock_and_deny_logged(self) -> None:
+        from core import db
+        from streamlit.testing.v1 import AppTest
+
+        os.environ["GHB_WORKSPACE_KEYS"] = "ws_alpha:alpha-secret,ws_beta:beta-secret"
+        at = AppTest.from_file(str(GHB_ROOT / "streamlit_app.py"), default_timeout=20).run()
+        self.assertFalse(at.exception, str(at.exception))
+
+        at.text_input[0].set_value("ws_alpha")
+        at.text_input[1].set_value("wrong-key")
+        at.button[0].click().run()
+        self.assertFalse(at.exception, str(at.exception))
+        self.assertTrue(any("Invalid Workspace ID" in e.value for e in at.error))
+
+        at.text_input[0].set_value("ws_alpha")
+        at.text_input[1].set_value("alpha-secret")
+        at.button[0].click().run()
+        self.assertFalse(at.exception, str(at.exception))
+        self.assertEqual(at.session_state["workspace_id"], "ws_alpha")
+
+        audit_df = db.load_audit_logs_df("ws_alpha")
+        actions = set(audit_df["action"].tolist())
+        self.assertIn("workspace_unlock_denied", actions)
+        self.assertIn("workspace_unlocked", actions)
+
+    # -----------------------------------------------------------------------
+    # 7. All 6 App Routes + Entrypoint Smoke Check
+    # -----------------------------------------------------------------------
+    def test_apptest_all_routes_render_cleanly(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        routes = [
+            None,
+            "app_pages/golden_hour_radar.py",
+            "app_pages/bid_intelligence.py",
+            "app_pages/rfp_shredder.py",
+            "app_pages/teaming_hub.py",
+            "app_pages/proposal_studio.py",
+            "app_pages/company_profile.py",
+        ]
+        for page_path in routes:
+            with self.subTest(page=page_path or "home"):
+                at = AppTest.from_file(str(GHB_ROOT / "streamlit_app.py"), default_timeout=20).run()
+                if page_path is not None:
+                    at.switch_page(page_path).run()
+                self.assertFalse(at.exception, f"{page_path}: {at.exception}")
+
+
+if __name__ == "__main__":
+    unittest.main()

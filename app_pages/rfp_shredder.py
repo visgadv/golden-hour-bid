@@ -14,12 +14,14 @@ from core.rfp_shredder import (
     shred_rfp_text,
 )
 from core.ui_helpers import (
+    active_workspace_id,
     card_header,
     guard_writable,
     is_read_only_demo,
     opportunity_selector,
 )
 
+ws_id = active_workspace_id()
 opp = opportunity_selector("shredder", label="Link compliance matrix to opportunity")
 if opp is None:
     st.stop()
@@ -136,17 +138,17 @@ with st.container(border=True):
             )
         else:
             if append_shred:
-                existing_df = db.load_compliance_df(opp_id)
+                existing_df = db.load_compliance_df(opp_id, workspace_id=ws_id)
                 combined = pd.concat([existing_df, new_matrix], ignore_index=True).drop_duplicates(
                     subset=["req_id", "requirement_text"]
                 )
-                db.replace_compliance_items(opp_id, combined)
+                db.replace_compliance_items(opp_id, combined, workspace_id=ws_id)
                 st.success(
                     f"Appended {len(new_matrix)} shredded items with deterministic citations ({result['high_risk_count']} high-risk).",
                     title="Shred complete",
                 )
             else:
-                db.replace_compliance_items(opp_id, new_matrix)
+                db.replace_compliance_items(opp_id, new_matrix, workspace_id=ws_id)
                 st.success(
                     f"Shredded {len(new_matrix)} compliance items with page/clause citations ({result['high_risk_count']} high-risk).",
                     title="Shred complete",
@@ -181,7 +183,7 @@ if shred_meta:
             )
 
 # --- Persistent Editable Compliance Matrix ---
-matrix_df = db.load_compliance_df(opp_id)
+matrix_df = db.load_compliance_df(opp_id, workspace_id=ws_id)
 
 if matrix_df.empty:
     st.info(
@@ -207,10 +209,21 @@ else:
                 "Live compliance traceability matrix",
                 "Every extracted 'shall' includes a deterministic source citation for proposal auditing.",
             )
-            csv_bytes = matrix_df.to_csv(index=False).encode("utf-8")
+            def _export_matrix_csv() -> bytes:
+                data = matrix_df.to_csv(index=False).encode("utf-8")
+                db.log_audit_event(
+                    ws_id,
+                    "export_csv",
+                    "compliance_matrix",
+                    str(opp_id),
+                    artifact_bytes=data,
+                    metadata={"notice_id": opp["notice_id"], "row_count": len(matrix_df)},
+                )
+                return data
+
             controls.download_button(
                 "Export CSV",
-                data=csv_bytes,
+                data=_export_matrix_csv,
                 file_name=f"{opp['notice_id']}_compliance_matrix.csv",
                 mime="text/csv",
                 icon=":material/download:",
@@ -254,7 +267,7 @@ else:
                 disabled=is_read_only_demo(),
             ):
                 if guard_writable("Saving compliance matrix"):
-                    db.replace_compliance_items(opp_id, edited_matrix)
+                    db.replace_compliance_items(opp_id, edited_matrix, workspace_id=ws_id)
                     st.toast("Compliance matrix saved.")
 
     with col_chart:

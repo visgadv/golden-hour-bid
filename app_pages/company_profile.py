@@ -116,7 +116,7 @@ with col_profile:
             "Upload a PNG, JPG, or WEBP avatar (max 2 MB, auto-cropped to 128x128) or use the local static fallback.",
         )
         v_col1, v_col2 = st.columns([1, 3], vertical_alignment="center")
-        active_avatar = str(resolve_visk_avatar_file(company.get("visk_avatar_path")))
+        active_avatar = str(resolve_visk_avatar_file(company.get("visk_avatar_path"), workspace_id=ws_id))
         v_col1.image(active_avatar, width=88, alt="Active Visk on Watch sidebar avatar")
 
         with v_col2:
@@ -169,8 +169,9 @@ with col_ops:
             badge_text="Demo Ready" if diag["demo_allowed"] else "Prod Locked",
         )
         auth_enabled = auth.is_auth_gate_enabled()
-        if auth_enabled:
-            # Never expose other tenants' workspace IDs when multi-tenant keys are enabled
+        hide_other_tenants = auth_enabled or auth.is_production_env()
+        if hide_other_tenants:
+            # Never expose other tenants' workspace IDs when multi-tenant keys or production mode are active
             allowed_ws = sorted(
                 auth.get_authorized_workspaces()
                 | {ws_id}
@@ -187,12 +188,20 @@ with col_ops:
             key="profile_ws_select",
         )
         if w_col2.button("Switch", type="secondary", width="stretch", key="profile_ws_switch"):
-            if chosen_ws == "demo" and auth_enabled and chosen_ws not in auth.get_authorized_workspaces():
-                st.session_state.demo_read_only = True
-            elif chosen_ws != "demo":
-                st.session_state.demo_read_only = False
-            if auth.is_workspace_authorized(chosen_ws):
+            prev_ro = bool(st.session_state.get("demo_read_only", False))
+            target_ro = (
+                True
+                if chosen_ws == "demo" and auth_enabled and chosen_ws not in auth.get_authorized_workspaces()
+                else (False if chosen_ws != "demo" else prev_ro)
+            )
+            # Check authorization BEFORE mutating active session_state flags
+            if chosen_ws == "demo" and diag["demo_allowed"] and target_ro:
+                can_switch = True
+            else:
+                can_switch = auth.is_workspace_authorized(chosen_ws)
+            if can_switch:
                 st.session_state.workspace_id = chosen_ws
+                st.session_state.demo_read_only = target_ro
                 st.session_state.pop("selected_opp_id", None)
                 clear_data_cache()
                 st.rerun()
@@ -293,15 +302,31 @@ with col_ops:
     with st.container(border=True):
         card_header("Pre-deploy persistence & security diagnostics", "Live Railway / production readiness checks")
         auth_active = bool(os.environ.get("GHB_ACCESS_KEY") or os.environ.get("GHB_WORKSPACE_KEYS"))
+        chain_ok, chain_count, chain_msg = db.verify_audit_chain(ws_id)
         st.table(
             {
                 ":material/folder_open: SQLite DB path": f"`{diag['db_path']}`",
                 ":material/folder_open: Visk assets dir": f"`{db.resolve_assets_dir()}`",
                 ":material/verified: SQLite journal mode": f":green-badge[{diag['journal_mode']}]" if diag["journal_mode"] == "WAL" else diag["journal_mode"],
                 ":material/upload_file: RFP upload guardrail": f"Max **{MAX_UPLOAD_MB} MB** · Max **{MAX_PDF_PAGES} pages**",
-                ":material/shield: Access-key gate": ":green-badge[Enabled (Per-Workspace Scope)]" if auth_active else ":orange-badge[Open locally — set GHB_ACCESS_KEY before public deploy]",
+                ":material/shield: Access-key gate": ":green-badge[Enabled (Per-Workspace Scope)]" if auth_active else (":red-badge[Fail-Closed in Prod — Set GHB_WORKSPACE_KEYS]" if auth.is_production_env() else ":orange-badge[Open locally — set GHB_WORKSPACE_KEYS before public deploy]"),
+                ":material/fact_check: Audit hash chain": f":green-badge[{chain_msg}]" if chain_ok else f":red-badge[{chain_msg}]",
                 ":material/wb_twilight: Demo Mode flag": ":blue-badge[Allowed]" if diag["demo_allowed"] else ":gray-badge[Disabled in prod]",
             },
             border="horizontal",
-            alt="Deployment diagnostics showing SQLite WAL status, persistent assets directory, upload guardrails, and access gate status",
+            alt="Deployment diagnostics showing SQLite WAL status, persistent assets directory, upload guardrails, access gate, and audit chain integrity",
         )
+        audit_exp = st.expander(f"Recent deterministic audit trail (`{ws_id}` · {chain_count} events)", expanded=False, on_change="rerun")
+        if audit_exp.open:
+            audit_df = db.load_audit_logs_df(ws_id, limit=25)
+            if audit_df.empty:
+                audit_exp.info("No audit events recorded for this workspace yet.", title="Empty audit log")
+            else:
+                show_audit = audit_df[["id", "created_at", "action", "entity_type", "entity_id", "artifact_sha256", "event_hash"]].copy()
+                show_audit["artifact_sha256"] = show_audit["artifact_sha256"].str.slice(0, 12)
+                show_audit["event_hash"] = show_audit["event_hash"].str.slice(0, 16)
+                audit_exp.dataframe(
+                    show_audit,
+                    hide_index=True,
+                    alt="Deterministic hash-chained audit trail scoped to the active workspace",
+                )

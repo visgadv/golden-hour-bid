@@ -49,7 +49,7 @@ section = st.segmented_control(
 # VIEW 1: Weighted Bid / No-Bid Gate & PWin Scorecard
 # ==============================================================================
 if section == "Bid / No-Bid Gate":
-    existing = db.get_bid_scorecard(opp_id) or {}
+    existing = db.get_bid_scorecard(opp_id, workspace_id=ws_id) or {}
     col_form, col_result = st.columns([3, 2])
 
     with col_form:
@@ -98,6 +98,7 @@ if section == "Bid / No-Bid Gate":
                             "recommendation": rec_label,
                             "rationale": rationale.strip(),
                         },
+                        workspace_id=ws_id,
                     )
                     clear_data_cache()
                     st.success(
@@ -264,7 +265,7 @@ else:
             years = r5.number_input("Contract years (Base + Options)", 1, 10, 5, 1, key=f"ptw_yrs_{opp_id}")
             esc = r6.number_input("Annual escalation (%)", 0.0, 8.0, 3.0, 0.25, key=f"ptw_esc_{opp_id}") / 100.0
 
-    raw_lines = db.load_pricing_lines_df(opp_id)
+    raw_lines = db.load_pricing_lines_df(opp_id, workspace_id=ws_id)
     with st.container(border=True):
         card_header(
             "Basis of Estimate (BOE) staffing table",
@@ -292,7 +293,7 @@ else:
             disabled=is_read_only_demo(),
         ):
             if guard_writable("Saving BOE table"):
-                db.save_pricing_lines(opp_id, edited_lines)
+                db.save_pricing_lines(opp_id, edited_lines, workspace_id=ws_id)
                 st.toast("Basis of Estimate saved to database.")
 
     computed_df, summary = build_pricing_summary(edited_lines, fringe, overhead, ga, fee, int(years), esc)

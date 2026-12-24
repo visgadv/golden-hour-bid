@@ -50,7 +50,7 @@ else:
         title="Prime-eligible — zero blocking gaps",
     )
 
-deals_df = db.load_teaming_deals_df(opp_id)
+deals_df = db.load_teaming_deals_df(opp_id, workspace_id=ws_id)
 col_roster, col_far = st.columns([3, 2])
 
 with col_far:
@@ -142,7 +142,7 @@ with col_roster:
                 disabled=is_read_only_demo(),
             ):
                 if guard_writable("Removing partner"):
-                    db.delete_teaming_deal(int(to_remove))
+                    db.delete_teaming_deal(int(to_remove), workspace_id=ws_id)
                     st.toast("Partner removed from team.")
                     st.rerun()
 
@@ -281,6 +281,7 @@ with st.container(border=True):
                         nda_status,
                         ta_status,
                         deal_notes.strip(),
+                        workspace_id=ws_id,
                     )
                     st.toast("Teaming roster updated.")
                     st.rerun()

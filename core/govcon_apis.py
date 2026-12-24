@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import re
 from typing import Any
 
 import requests
@@ -19,6 +20,33 @@ NOTICE_TYPE_MAP = {
 }
 
 
+def _redact_secret(text: str, secret: str) -> str:
+    """Scrub API keys and api_key query parameters from error messages before returning to UI."""
+    cleaned = re.sub(r"(api_key=)[^&\s'\"]+", r"\1[REDACTED]", str(text), flags=re.IGNORECASE)
+    if secret:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _parse_sam_estimated_value(item: dict[str, Any]) -> float:
+    """Extract estimated/award dollar value from SAM.gov payload when present."""
+    award = item.get("award") if isinstance(item.get("award"), dict) else {}
+    for candidate in (
+        award.get("amount"),
+        item.get("estimatedValue"),
+        item.get("baseAndAllOptionsValue"),
+    ):
+        if candidate is None or str(candidate).strip() == "":
+            continue
+        try:
+            val = float(str(candidate).replace("$", "").replace(",", "").strip())
+            if val > 0:
+                return val
+        except ValueError:
+            continue
+    return 0.0
+
+
 def fetch_sam_opportunities(
     api_key: str,
     naics_code: str = "541512",
@@ -26,7 +54,8 @@ def fetch_sam_opportunities(
     limit: int = 10,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Query live SAM.gov Opportunities v2 API for Sources Sought, RFIs, and RFPs."""
-    if not api_key.strip():
+    clean_key = api_key.strip()
+    if not clean_key:
         return [], "Provide a free SAM.gov Public API key (from sam.gov -> Account Details) to sync live notices."
 
     today = date.today()
@@ -34,7 +63,7 @@ def fetch_sam_opportunities(
     posted_to = today.strftime("%m/%d/%Y")
 
     params = {
-        "api_key": api_key.strip(),
+        "api_key": clean_key,
         "postedFrom": posted_from,
         "postedTo": posted_to,
         "ncode": naics_code.strip(),
@@ -43,12 +72,15 @@ def fetch_sam_opportunities(
     }
     try:
         resp = requests.get(SAM_OPPS_URL, params=params, timeout=15)
-        if resp.status_code == 401 or resp.status_code == 403:
+        if resp.status_code in {401, 403}:
             return [], "SAM.gov rejected the API key (HTTP 401/403). Verify the key in Account Details on sam.gov."
         resp.raise_for_status()
         payload = resp.json()
+    except requests.HTTPError as exc:
+        code = exc.response.status_code if exc.response is not None else "unknown"
+        return [], f"SAM.gov API returned HTTP {code}. Please retry shortly."
     except requests.RequestException as exc:
-        return [], f"Unable to reach SAM.gov API right now: {exc}"
+        return [], f"Unable to reach SAM.gov API right now ({type(exc).__name__}): {_redact_secret(str(exc), clean_key)}"
 
     results: list[dict[str, Any]] = []
     for item in payload.get("opportunitiesData", []):
@@ -68,7 +100,7 @@ def fetch_sam_opportunities(
                 "notice_type": ntype,
                 "set_aside": str(item.get("typeOfSetAsideDescription") or "Unrestricted"),
                 "naics": str(item.get("naicsCode") or naics_code),
-                "estimated_value": 10000000.0,
+                "estimated_value": _parse_sam_estimated_value(item),
                 "response_deadline": dl_date.isoformat(),
                 "posted_date": str(item.get("postedDate") or today.isoformat())[:10],
                 "golden_hour_days_left": days_left,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 from datetime import date
@@ -160,6 +161,37 @@ def generate_section_draft(
     )
 
 
+def compute_content_sha256(content: str | bytes) -> str:
+    """Return deterministic SHA-256 hex digest for proposal narrative or export bytes."""
+    raw = content.encode("utf-8") if isinstance(content, str) else content
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_watermarked_markdown(
+    draft_markdown: str,
+    *,
+    workspace_id: str,
+    solicitation_id: str,
+    draft_status: str = "Pink Team",
+    approved_verified: bool = False,
+    audit_id: str = "",
+) -> bytes:
+    """Wrap exported Markdown with deterministic classification/watermark header and SHA-256 digest."""
+    is_approved = bool(approved_verified) and str(draft_status).strip().lower() in {"final ready", "approved"}
+    status_tag = "APPROVED / FINAL" if is_approved else f"DRAFT — UNAPPROVED ({draft_status.upper()})"
+    content_sha = compute_content_sha256(draft_markdown)
+    audit_line = f"<!-- Audit-ID: {audit_id} -->\n" if audit_id else ""
+    header = (
+        f"<!-- Golden Hour Bid Document Stamp -->\n"
+        f"<!-- Status: {status_tag} -->\n"
+        f"<!-- Workspace: {workspace_id} | Solicitation: {solicitation_id} -->\n"
+        f"<!-- Content-SHA256: {content_sha} -->\n"
+        f"{audit_line}\n"
+        f"> **DOCUMENT STATUS: {status_tag}** · Workspace `{workspace_id}` · Solicitation `{solicitation_id}` · Digest `{content_sha[:16]}`\n\n"
+    )
+    return (header + draft_markdown).encode("utf-8")
+
+
 def build_capability_pdf_bytes(
     company: dict[str, Any],
     opp: dict[str, Any],
@@ -168,12 +200,20 @@ def build_capability_pdf_bytes(
     *,
     workspace_id: str = "default",
     draft_status: str = "Pink Team",
+    approved_verified: bool = False,
+    audit_id: str = "",
 ) -> bytes:
-    """Render a print-clean federal PDF with workspace/solicitation footer and unapproved DRAFT watermark."""
+    """Render a print-clean federal PDF with workspace/solicitation footer, SHA-256 digest, and server-verified DRAFT watermark."""
     buf = io.BytesIO()
     solicitation_id = _strip_decorative_chrome(str(opp.get("notice_id", "UNSPECIFIED")))
     safe_workspace = _strip_decorative_chrome(workspace_id)
-    is_approved = str(draft_status).strip().lower() in {"final ready", "approved"}
+    # Fail-safe: watermark is removed ONLY when server-side persisted approval is verified
+    is_approved = bool(approved_verified) and str(draft_status).strip().lower() in {"final ready", "approved"}
+    content_sha = compute_content_sha256(
+        f"{safe_workspace}|{solicitation_id}|{draft_status}|{int(is_approved)}|{draft_markdown}"
+    )
+    digest_short = content_sha[:16]
+    audit_suffix = f" · Audit: {_strip_decorative_chrome(audit_id)}" if audit_id else ""
 
     doc = SimpleDocTemplate(
         buf,
@@ -183,36 +223,38 @@ def build_capability_pdf_bytes(
         topMargin=0.65 * inch,
         bottomMargin=0.72 * inch,
         title=f"{solicitation_id} — {company.get('company_name', 'Golden Hour Bid')}",
+        subject=f"Workspace={safe_workspace};Status={'APPROVED' if is_approved else 'DRAFT'};SHA256={content_sha}",
     )
 
     def _draw_page_chrome(canvas: Any, _doc: Any) -> None:
         canvas.saveState()
-        # Diagonal DRAFT watermark when unapproved
+        # Diagonal DRAFT watermark unless server-persisted Final Ready / Approved state is verified
         if not is_approved:
-            canvas.setFont("Helvetica-Bold", 48)
-            canvas.setFillColor(colors.Color(0.72, 0.25, 0.08, alpha=0.12))
+            canvas.setFont("Helvetica-Bold", 44)
+            canvas.setFillColor(colors.Color(0.72, 0.25, 0.08, alpha=0.14))
             canvas.translate(letter[0] / 2.0, letter[1] / 2.0)
             canvas.rotate(38)
-            canvas.drawCentredString(0, 0, f"DRAFT — {draft_status.upper()}")
+            wm_label = f"DRAFT — {draft_status.upper()}" if str(draft_status).strip().lower() not in {"final ready", "approved"} else "DRAFT — UNAPPROVED"
+            canvas.drawCentredString(0, 0, wm_label)
             canvas.restoreState()
             canvas.saveState()
 
-        # Crisp federal header rule & running footer with exact workspace_id & solicitation ID
+        # Crisp federal header rule & running footer with exact workspace_id, solicitation ID, and deterministic SHA-256 digest
         canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
         canvas.setLineWidth(0.5)
         canvas.line(0.65 * inch, 0.54 * inch, letter[0] - 0.65 * inch, 0.54 * inch)
-        canvas.setFont("Helvetica", 7.5)
+        canvas.setFont("Helvetica", 7.2)
         canvas.setFillColor(colors.HexColor("#475569"))
         status_tag = "APPROVED / FINAL" if is_approved else f"DRAFT ({draft_status})"
         canvas.drawString(
             0.65 * inch,
             0.38 * inch,
-            f"Workspace: {safe_workspace}  |  Solicitation ID: {solicitation_id}  |  Status: {status_tag}",
+            f"Workspace: {safe_workspace} | Solicitation: {solicitation_id} | {status_tag} | SHA256: {digest_short}{audit_suffix}",
         )
         canvas.drawRightString(
             letter[0] - 0.65 * inch,
             0.38 * inch,
-            f"Page {canvas.getPageNumber()} · Generated {date.today().isoformat()}",
+            f"Page {canvas.getPageNumber()} · {date.today().isoformat()}",
         )
         canvas.restoreState()
 

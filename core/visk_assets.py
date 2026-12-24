@@ -1,10 +1,10 @@
-"""Persistent Visk avatar asset manager anchored strictly to GHB_ASSETS_DIR (/data/ghb_assets)."""
+"""Persistent Visk avatar asset manager anchored strictly to per-workspace dirs in GHB_ASSETS_DIR."""
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
-import re
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -13,6 +13,18 @@ from core.db import resolve_assets_dir
 
 MAX_AVATAR_BYTES = 2 * 1024 * 1024  # 2 MB safe cap
 ALLOWED_AVATAR_FORMATS = {"PNG", "JPEG", "WEBP"}
+
+
+def _workspace_subdir_name(workspace_id: str) -> str:
+    """Collision-free deterministic subdirectory name for a single workspace_id."""
+    digest = hashlib.sha256((workspace_id or "default").strip().encode("utf-8")).hexdigest()[:16]
+    return f"ws_{digest}"
+
+
+def _workspace_assets_dir(workspace_id: str) -> Path:
+    ws_dir = (resolve_assets_dir().resolve() / _workspace_subdir_name(workspace_id)).resolve()
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    return ws_dir
 
 
 def ensure_default_visk_avatar() -> Path:
@@ -36,14 +48,15 @@ def ensure_default_visk_avatar() -> Path:
     return default_path
 
 
-def resolve_visk_avatar_file(stored_ref: str | None = None) -> Path:
-    """Resolve stored avatar filename strictly inside resolve_assets_dir() (prevents path traversal & survives redeploys)."""
-    assets_root = resolve_assets_dir().resolve()
+def resolve_visk_avatar_file(stored_ref: str | None = None, *, workspace_id: str = "default") -> Path:
+    """Resolve stored avatar strictly inside the active workspace's own asset subdirectory."""
     if stored_ref:
-        # Anchor by basename so even legacy absolute paths or container rebuilds resolve inside GHB_ASSETS_DIR
+        assets_root = resolve_assets_dir().resolve()
+        ws_dir = (assets_root / _workspace_subdir_name(workspace_id)).resolve()
         safe_name = Path(stored_ref).name
-        candidate = (assets_root / safe_name).resolve()
-        if candidate.parent == assets_root and candidate.is_file():
+        # Only permit loading from this workspace's isolated directory (never another tenant's file)
+        candidate = (ws_dir / safe_name).resolve()
+        if candidate.parent == ws_dir and candidate.is_file():
             return candidate
     return ensure_default_visk_avatar()
 
@@ -53,7 +66,7 @@ def save_validated_visk_avatar(
     filename: str,
     workspace_id: str,
 ) -> tuple[str | None, str | None]:
-    """Validate uploaded avatar and write a 128x128 PNG into GHB_ASSETS_DIR; returns basename to persist in SQLite."""
+    """Validate uploaded avatar and write a 128x128 PNG into the workspace's isolated asset dir."""
     if len(file_bytes) > MAX_AVATAR_BYTES:
         return None, f"Avatar file is too large ({len(file_bytes) / (1024 * 1024):.2f} MB). Maximum allowed size is 2.0 MB."
 
@@ -76,17 +89,18 @@ def save_validated_visk_avatar(
     top = (img.height - side) // 2
     img = img.crop((left, top, left + side, top + side)).resize((128, 128), Image.Resampling.LANCZOS)
 
-    safe_ws = re.sub(r"[^a-zA-Z0-9_-]", "_", workspace_id or "default")[:32]
-    out_filename = f"visk_{safe_ws}.png"
-    out_path = resolve_assets_dir() / out_filename
+    ws_sub = _workspace_subdir_name(workspace_id)
+    out_dir = _workspace_assets_dir(workspace_id)
+    out_filename = "visk.png"
+    out_path = out_dir / out_filename
     img.save(out_path, format="PNG")
-    # Return basename only so DB stays portable across Railway redeploys / volume mounts
-    return out_filename, None
+    # Return relative workspace-scoped reference so DB stays portable across Railway redeploys
+    return f"{ws_sub}/{out_filename}", None
 
 
-def load_visk_avatar_data_uri(stored_ref: str | None = None) -> str:
-    """Return a base64 data URI read from GHB_ASSETS_DIR (or fallback emblem)."""
-    target = resolve_visk_avatar_file(stored_ref)
+def load_visk_avatar_data_uri(stored_ref: str | None = None, *, workspace_id: str = "default") -> str:
+    """Return a base64 data URI read strictly from the active workspace's asset dir (or fallback emblem)."""
+    target = resolve_visk_avatar_file(stored_ref, workspace_id=workspace_id)
     raw = target.read_bytes()
     b64 = base64.b64encode(raw).decode("ascii")
     return f"data:image/png;base64,{b64}"

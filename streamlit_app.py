@@ -23,8 +23,14 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Initialize SQLite with WAL mode once
-db.init_db("default")
+# Initialize SQLite schema & WAL mode once per DB path per server process
+@st.cache_resource
+def _bootstrap_db_once(db_path_str: str) -> str:
+    db.init_db("default")
+    return db_path_str
+
+
+_bootstrap_db_once(str(db.resolve_db_path()))
 
 # Session defaults
 if "workspace_id" not in st.session_state:
@@ -39,28 +45,35 @@ if "demo_read_only" not in st.session_state:
 if "sam_api_key" not in st.session_state:
     st.session_state.sam_api_key = os.environ.get("SAM_API_KEY", "")
 
-# Strict per-workspace authorization gate on EVERY rerun when keys are configured
+# Strict per-workspace authorization gate on EVERY rerun when keys are configured (or fail-closed in prod)
 ws_id = active_workspace_id()
 if not auth.is_workspace_authorized(ws_id):
     apply_golden_hour_bid_theme(
-        visk_avatar_url=load_visk_avatar_data_uri(),
+        visk_avatar_url=load_visk_avatar_data_uri(workspace_id="default"),
         visk_note="Perimeter locked • Key required",
     )
     with st.container(border=True):
         st.subheader("Workspace access gate", icon=":material/shield:")
-        st.caption(
-            "Multi-tenant access protection is active (`GHB_WORKSPACE_KEYS` / `GHB_ACCESS_KEY`). "
-            "Enter the exact Workspace ID and its matching access key to continue."
-        )
-        with st.form("workspace_auth_gate"):
-            req_ws = st.text_input("Workspace ID", value=ws_id)
-            req_key = st.text_input("Workspace access key", type="password", placeholder="Enter matching workspace key...")
-            if st.form_submit_button("Unlock workspace", type="primary", width="stretch"):
-                if auth.verify_and_authorize_workspace(req_ws, req_key):
-                    st.session_state.pop("selected_opp_id", None)
-                    st.rerun()
-                else:
-                    st.error("Invalid Workspace ID or access key.", title="Access denied")
+        if auth.is_auth_misconfigured_for_prod():
+            st.error(
+                "Production fail-closed mode is active, but neither `GHB_WORKSPACE_KEYS` nor `GHB_ACCESS_KEY` is configured. "
+                "Set `GHB_WORKSPACE_KEYS=workspace:strong-secret` in your Railway environment variables and redeploy.",
+                title="Access keys required in production",
+            )
+        else:
+            st.caption(
+                "Multi-tenant access protection is active (`GHB_WORKSPACE_KEYS` / `GHB_ACCESS_KEY`). "
+                "Enter the exact Workspace ID and its matching access key to continue."
+            )
+            with st.form("workspace_auth_gate"):
+                req_ws = st.text_input("Workspace ID", value=ws_id)
+                req_key = st.text_input("Workspace access key", type="password", placeholder="Enter matching workspace key...")
+                if st.form_submit_button("Unlock workspace", type="primary", width="stretch"):
+                    if auth.verify_and_authorize_workspace(req_ws, req_key):
+                        st.session_state.pop("selected_opp_id", None)
+                        st.rerun()
+                    else:
+                        st.error("Invalid Workspace ID or access key.", title="Access denied")
         if db.is_demo_mode_allowed():
             if st.button("Open Read-Only Demo Sandbox", icon=":material/visibility:", type="secondary"):
                 db.seed_workspace_sample_bids("demo", reset_existing=False)
@@ -150,8 +163,8 @@ pages = {
 
 current_page = st.navigation(pages, position="sidebar")
 
-# Load workspace Visk avatar strictly from GHB_ASSETS_DIR (or fallback emblem)
-visk_uri = load_visk_avatar_data_uri(company.get("visk_avatar_path"))
+# Load workspace Visk avatar strictly from active workspace's isolated dir in GHB_ASSETS_DIR
+visk_uri = load_visk_avatar_data_uri(company.get("visk_avatar_path"), workspace_id=ws_id)
 urgent_n = int((opps_df["golden_hour_days_left"] <= 14).sum()) if not opps_df.empty else 0
 visk_status_line = (
     f"{urgent_n} closing <14d • Deadlines synced" if urgent_n else "Overlook quiet • Deadlines synced"

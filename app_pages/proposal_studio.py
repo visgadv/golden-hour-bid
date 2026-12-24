@@ -10,6 +10,7 @@ from core import db
 from core.ics_export import build_opportunity_ics
 from core.proposal_engine import (
     build_capability_pdf_bytes,
+    build_watermarked_markdown,
     generate_section_draft,
     generate_win_themes,
     rank_past_performance,
@@ -35,7 +36,7 @@ if opp is None:
 opp_id = int(opp["id"])
 pp_df = cached_past_performance(ws_id)
 ranked_pp = rank_past_performance(pp_df, opp)
-compliance_df = db.load_compliance_df(opp_id)
+compliance_df = db.load_compliance_df(opp_id, workspace_id=ws_id)
 
 studio_view = st.segmented_control(
     "Studio workspace",
@@ -50,7 +51,7 @@ studio_view = st.segmented_control(
 # VIEW 1: Compliance-Linked Section Drafter & Watermarked PDF Exporter
 # ==============================================================================
 if studio_view == "Proposal & Sources Sought Drafter":
-    existing_drafts = db.load_proposal_drafts(opp_id)
+    existing_drafts = db.load_proposal_drafts(opp_id, workspace_id=ws_id)
     draft_map = {d["section_name"]: d for d in existing_drafts}
 
     section_choices = [
@@ -75,17 +76,13 @@ if studio_view == "Proposal & Sources Sought Drafter":
             status_opts = ["Outline", "Pink Team", "Red Team", "Gold Team", "Final Ready"]
             saved_draft = draft_map.get(section_name)
             default_status = saved_draft["status"] if saved_draft and saved_draft["status"] in status_opts else "Pink Team"
-            draft_status = c2.selectbox("Review stage", status_opts, index=status_opts.index(default_status), key=f"studio_stat_{opp_id}")
-
-            is_final = draft_status == "Final Ready"
-            with st.container(horizontal=True):
-                st.badge(
-                    "Approved PDF (No watermark)" if is_final else f"Unapproved PDF (DRAFT — {draft_status.upper()} watermark)",
-                    icon=":material/verified:" if is_final else ":material/warning:",
-                    color="green" if is_final else "orange",
-                )
-                st.badge(f"Workspace: {ws_id}", color="blue")
-                st.badge(f"Solicitation: {opp['notice_id']}", color="gray")
+            draft_status = c2.selectbox(
+                "Review stage",
+                status_opts,
+                index=status_opts.index(default_status),
+                key=f"studio_stat_{opp_id}",
+                disabled=is_read_only_demo(),
+            )
 
             auto_themes = generate_win_themes(company, opp, ranked_pp)
             if saved_draft:
@@ -105,8 +102,45 @@ if studio_view == "Proposal & Sources Sought Drafter":
             if themes_key not in st.session_state:
                 st.session_state[themes_key] = "\n".join(initial_themes)
 
+            current_editor_text = str(st.session_state.get(editor_key, initial_md))
+            # Watermark is removed ONLY when persisted in SQLite as Final Ready and matches current text (never in read-only demo)
+            is_approved_persisted = (
+                (not is_read_only_demo())
+                and saved_draft is not None
+                and str(saved_draft.get("status", "")).strip() == "Final Ready"
+                and str(saved_draft.get("draft_markdown", "")) == current_editor_text
+                and draft_status == "Final Ready"
+            )
             with st.container(horizontal=True):
-                if st.button("Regenerate from vault & matrix", icon=":material/auto_awesome:", type="secondary", key=f"regen_{opp_id}"):
+                if is_approved_persisted:
+                    st.badge(
+                        "Approved PDF (Verified Final — No watermark)",
+                        icon=":material/verified:",
+                        color="green",
+                    )
+                elif draft_status == "Final Ready":
+                    st.badge(
+                        "Unsaved / Unverified Final — PDF stays DRAFT watermarked until saved",
+                        icon=":material/warning:",
+                        color="orange",
+                    )
+                else:
+                    st.badge(
+                        f"Unapproved PDF (DRAFT — {draft_status.upper()} watermark)",
+                        icon=":material/warning:",
+                        color="orange",
+                    )
+                st.badge(f"Workspace: {ws_id}", color="blue")
+                st.badge(f"Solicitation: {opp['notice_id']}", color="gray")
+
+            with st.container(horizontal=True):
+                if st.button(
+                    "Regenerate from vault & matrix",
+                    icon=":material/auto_awesome:",
+                    type="secondary",
+                    key=f"regen_{opp_id}",
+                    disabled=is_read_only_demo(),
+                ):
                     fresh_themes = generate_win_themes(company, opp, ranked_pp)
                     st.session_state[themes_key] = "\n".join(fresh_themes)
                     st.session_state[editor_key] = generate_section_draft(
@@ -119,23 +153,93 @@ if studio_view == "Proposal & Sources Sought Drafter":
                 "Win themes (one Feature -> Benefit -> Proof theme per line)",
                 key=themes_key,
                 height=105,
+                disabled=is_read_only_demo(),
             )
             draft_text = st.text_area(
                 "Proposal narrative (Markdown)",
                 key=editor_key,
                 height=320,
+                disabled=is_read_only_demo(),
             )
 
             themes_list = [t.strip() for t in themes_text.splitlines() if t.strip()]
-            pdf_bytes = build_capability_pdf_bytes(
-                company,
-                opp,
-                ranked_pp,
-                draft_text,
-                workspace_id=ws_id,
-                draft_status=draft_status,
-            )
-            ics_bytes = build_opportunity_ics([opp], workspace_id=ws_id)
+
+            def _export_pdf() -> bytes:
+                # Re-verify server-side persisted approval state at export time
+                persisted = db.get_saved_proposal_draft(opp_id, section_name, workspace_id=ws_id)
+                verified_final = (
+                    (not is_read_only_demo())
+                    and persisted is not None
+                    and str(persisted.get("status", "")).strip() == "Final Ready"
+                    and str(persisted.get("draft_markdown", "")) == draft_text
+                    and draft_status == "Final Ready"
+                )
+                audit_rec = db.log_audit_event(
+                    ws_id,
+                    "export_pdf",
+                    "proposal_draft",
+                    f"{opp_id}:{section_name}",
+                    artifact_bytes=draft_text.encode("utf-8"),
+                    metadata={
+                        "notice_id": opp["notice_id"],
+                        "section_name": section_name,
+                        "draft_status": draft_status,
+                        "approved_verified": verified_final,
+                    },
+                )
+                return build_capability_pdf_bytes(
+                    company,
+                    opp,
+                    ranked_pp,
+                    draft_text,
+                    workspace_id=ws_id,
+                    draft_status=draft_status,
+                    approved_verified=verified_final,
+                    audit_id=audit_rec["audit_id"],
+                )
+
+            def _export_ics() -> bytes:
+                data = build_opportunity_ics([opp], workspace_id=ws_id)
+                db.log_audit_event(
+                    ws_id,
+                    "export_ics",
+                    "opportunity",
+                    str(opp_id),
+                    artifact_bytes=data,
+                    metadata={"notice_id": opp["notice_id"], "scope": "proposal_studio"},
+                )
+                return data
+
+            def _export_md() -> bytes:
+                persisted = db.get_saved_proposal_draft(opp_id, section_name, workspace_id=ws_id)
+                verified_final = (
+                    (not is_read_only_demo())
+                    and persisted is not None
+                    and str(persisted.get("status", "")).strip() == "Final Ready"
+                    and str(persisted.get("draft_markdown", "")) == draft_text
+                    and draft_status == "Final Ready"
+                )
+                audit_rec = db.log_audit_event(
+                    ws_id,
+                    "export_markdown",
+                    "proposal_draft",
+                    f"{opp_id}:{section_name}",
+                    artifact_bytes=draft_text.encode("utf-8"),
+                    metadata={
+                        "notice_id": opp["notice_id"],
+                        "section_name": section_name,
+                        "draft_status": draft_status,
+                        "approved_verified": verified_final,
+                    },
+                )
+                return build_watermarked_markdown(
+                    draft_text,
+                    workspace_id=ws_id,
+                    solicitation_id=str(opp["notice_id"]),
+                    draft_status=draft_status,
+                    approved_verified=verified_final,
+                    audit_id=audit_rec["audit_id"],
+                )
 
             with st.container(horizontal=True):
                 if st.button(
@@ -146,19 +250,27 @@ if studio_view == "Proposal & Sources Sought Drafter":
                     disabled=is_read_only_demo(),
                 ):
                     if guard_writable("Saving proposal draft"):
-                        db.save_proposal_draft(opp_id, section_name, themes_list, draft_text, draft_status)
-                        st.toast(f"Saved '{section_name}' ({draft_status}).")
+                        audit_rec = db.save_proposal_draft(
+                            opp_id,
+                            section_name,
+                            themes_list,
+                            draft_text,
+                            draft_status,
+                            workspace_id=ws_id,
+                        )
+                        st.toast(f"Saved '{section_name}' ({draft_status}) · Audit {audit_rec['audit_id']}.")
+                        st.rerun()
                 st.download_button(
                     "Download Capability PDF",
-                    data=pdf_bytes,
-                    file_name=f"{opp['notice_id']}_{'FINAL' if is_final else 'DRAFT'}_Brief.pdf",
+                    data=_export_pdf,
+                    file_name=f"{opp['notice_id']}_{'FINAL' if is_approved_persisted else 'DRAFT'}_Brief.pdf",
                     mime="application/pdf",
                     icon=":material/download:",
                     key=f"dl_pdf_{opp_id}",
                 )
                 st.download_button(
                     "Deadline .ics (48h/24h)",
-                    data=ics_bytes,
+                    data=_export_ics,
                     file_name=f"{opp['notice_id']}_deadline.ics",
                     mime="text/calendar",
                     icon=":material/schedule:",
@@ -166,8 +278,8 @@ if studio_view == "Proposal & Sources Sought Drafter":
                 )
                 st.download_button(
                     "Export Markdown",
-                    data=draft_text.encode("utf-8"),
-                    file_name=f"{opp['notice_id']}_draft.md",
+                    data=_export_md,
+                    file_name=f"{opp['notice_id']}_{'FINAL' if is_approved_persisted else 'DRAFT'}.md",
                     mime="text/markdown",
                     icon=":material/description:",
                     key=f"dl_md_{opp_id}",
