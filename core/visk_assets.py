@@ -13,6 +13,9 @@ from core.db import resolve_assets_dir
 
 MAX_AVATAR_BYTES = 2 * 1024 * 1024  # 2 MB safe cap
 ALLOWED_AVATAR_FORMATS = {"PNG", "JPEG", "WEBP"}
+BUNDLED_VISK_DEFAULT = (
+    Path(__file__).resolve().parent.parent / "static" / "golden-hour-intel-theme" / "art" / "visk_default.png"
+)
 
 
 def _workspace_subdir_name(workspace_id: str) -> str:
@@ -28,22 +31,17 @@ def _workspace_assets_dir(workspace_id: str) -> Path:
 
 
 def ensure_default_visk_avatar() -> Path:
-    """Create a crisp fallback PNG emblem inside GHB_ASSETS_DIR if not yet present."""
+    """Return the bundled Visk face portrait PNG (or generate a fallback PNG inside GHB_ASSETS_DIR)."""
+    if BUNDLED_VISK_DEFAULT.is_file():
+        return BUNDLED_VISK_DEFAULT
+
     default_path = resolve_assets_dir() / "visk_default.png"
     if default_path.exists():
         return default_path
 
-    img = Image.new("RGBA", (128, 128), (15, 23, 42, 255))
+    img = Image.new("RGBA", (128, 128), (21, 19, 43, 255))
     draw = ImageDraw.Draw(img)
-    draw.ellipse((6, 6, 122, 122), fill=(26, 36, 58, 255), outline=(251, 191, 36, 230), width=5)
-    gold = (251, 191, 36, 255)
-    soft_gold = (253, 230, 138, 255)
-    draw.ellipse((42, 62, 86, 98), fill=gold)
-    draw.ellipse((28, 42, 46, 62), fill=soft_gold)
-    draw.ellipse((48, 30, 64, 52), fill=soft_gold)
-    draw.ellipse((66, 30, 82, 52), fill=soft_gold)
-    draw.ellipse((84, 42, 102, 62), fill=soft_gold)
-
+    draw.ellipse((6, 6, 122, 122), fill=(30, 27, 58, 255), outline=(233, 185, 73, 240), width=5)
     img.save(default_path, format="PNG")
     return default_path
 

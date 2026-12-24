@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import streamlit as st
 
 from core import auth, db
-from core.theme import apply_golden_hour_bid_theme
+from core.theme import apply_golden_hour_bid_theme, get_active_theme_mode
 from core.ui_helpers import (
     active_workspace_id,
     cached_company_profile,
@@ -17,8 +18,11 @@ from core.ui_helpers import (
 )
 from core.visk_assets import load_visk_avatar_data_uri
 
+_FAVICON_PATH = Path(__file__).resolve().parent / "static" / "golden-hour-intel-theme" / "logo" / "golden-hour-intel-icon-64.png"
+
 st.set_page_config(
-    page_icon=":material/wb_twilight:",
+    page_title="Golden Hour Bid",
+    page_icon=str(_FAVICON_PATH) if _FAVICON_PATH.exists() else ":material/wb_twilight:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -51,6 +55,7 @@ if not auth.is_workspace_authorized(ws_id):
     apply_golden_hour_bid_theme(
         visk_avatar_url=load_visk_avatar_data_uri(workspace_id="default"),
         visk_note="Perimeter locked • Key required",
+        workspace_id=ws_id,
     )
     with st.container(border=True):
         st.subheader("Workspace access gate", icon=":material/shield:")
@@ -163,13 +168,20 @@ pages = {
 
 current_page = st.navigation(pages, position="sidebar")
 
-# Load workspace Visk avatar strictly from active workspace's isolated dir in GHB_ASSETS_DIR
+# Load workspace Visk avatar strictly from active workspace's isolated dir in GHB_ASSETS_DIR (or bundled Visk face portrait)
 visk_uri = load_visk_avatar_data_uri(company.get("visk_avatar_path"), workspace_id=ws_id)
 urgent_n = int((opps_df["golden_hour_days_left"] <= 14).sum()) if not opps_df.empty else 0
 visk_status_line = (
     f"{urgent_n} closing <14d • Deadlines synced" if urgent_n else "Overlook quiet • Deadlines synced"
 )
-apply_golden_hour_bid_theme(visk_avatar_url=visk_uri, visk_note=visk_status_line)
+apply_golden_hour_bid_theme(
+    visk_avatar_url=visk_uri,
+    visk_note=visk_status_line,
+    mode=get_active_theme_mode(),
+    opp_count=len(opps_df),
+    urgent_count=urgent_n,
+    workspace_id=ws_id,
+)
 
 with st.sidebar:
     st.space("small")
@@ -186,6 +198,13 @@ with st.sidebar:
             f"Pipeline: **{len(opps_df)} opportunities** ({fmt_currency_m(float(opps_df['estimated_value'].sum()))})  \n"
             f"Active capture: **{len(active_df)} deals** ({fmt_currency_m(float(active_df['estimated_value'].sum()))})"
         )
+    st.divider()
+    is_light_now = get_active_theme_mode() == "light"
+    light_toggle = st.toggle("Light mode", value=is_light_now, key="ghb_light_mode_toggle")
+    desired_mode = "light" if light_toggle else "dark"
+    if desired_mode != get_active_theme_mode():
+        st.session_state.ghb_theme_mode = desired_mode
+        st.rerun()
     if auth.is_auth_gate_enabled() and st.button("Lock session", icon=":material/shield:", type="tertiary"):
         auth.lock_all_workspaces()
         st.rerun()

@@ -1,77 +1,73 @@
-# Golden Hour Bid — Orbital & Civil Command dark twilight theme
-# Tuned to pair seamlessly with the twilight navy (#0B1220 -> #111B30) and golden-amber hero.
+# Golden Hour Bid — Golden Hour City theme (exact visual match to Golden Hour Intel)
+# Public brand assets live in static/golden-hour-intel-theme/; tenant uploads stay isolated in GHB_ASSETS_DIR (/data/ghb_assets).
 
 [server]
-enableStaticServing = false
+enableStaticServing = true
 
 [theme]
 base = "dark"
-font = "'Instrument Sans':https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400..700&display=swap"
-headingFont = "'Fraunces':https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500..700&display=swap"
-codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400..600&display=swap"
+font = "sans serif"
 baseFontSize = 14
 baseFontWeight = 400
 codeFontSize = "13px"
-headingFontSizes = ["28px", "21px", "16px", "15px", "14px", "12px"]
-headingFontWeights = [650, 600, 600, 600, 500, 500]
-metricValueFontSize = "1.8rem"
-metricValueFontWeight = 650
+metricValueFontSize = "1.75rem"
+metricValueFontWeight = 700
 baseRadius = "0.75rem"
-buttonRadius = "0.6rem"
+buttonRadius = "0.5rem"
 showWidgetBorder = true
 showSidebarBorder = true
 linkUnderline = false
-paddingTop = "1rem"
-paddingBottom = "3rem"
+paddingTop = "1.25rem"
+paddingBottom = "2.75rem"
 
-primaryColor = "#B45309"
-backgroundColor = "#0B1220"
-secondaryBackgroundColor = "#111B30"
-codeBackgroundColor = "#111B30"
-textColor = "#F8FAFC"
-linkColor = "#FBBF24"
-borderColor = "#24324D"
-codeTextColor = "#E2E8F0"
-blueColor = "#38BDF8"
-greenColor = "#4ADE80"
-yellowColor = "#FBBF24"
-orangeColor = "#FB923C"
-redColor = "#F87171"
-violetColor = "#A78BFA"
-grayColor = "#94A3B8"
+primaryColor = "#E9B949"
+backgroundColor = "#0B0A1A"
+secondaryBackgroundColor = "#15132B"
+codeBackgroundColor = "#15132B"
+textColor = "#F6EEDC"
+linkColor = "#F2C14E"
+borderColor = "#3B3154"
+codeTextColor = "#F6EEDC"
+blueColor = "#B49CFF"
+greenColor = "#4FD1B5"
+yellowColor = "#F2C14E"
+orangeColor = "#F2A541"
+redColor = "#FF7A7A"
+violetColor = "#B49CFF"
+grayColor = "#B8AD98"
 chartCategoricalColors = [
-    "#F59E0B",
-    "#38BDF8",
-    "#2DD4BF",
-    "#FB923C",
-    "#A78BFA",
-    "#4ADE80",
-    "#F472B6",
-    "#94A3B8",
+    "#F2C14E",
+    "#4FD1B5",
+    "#B49CFF",
+    "#E8744F",
+    "#C76B8E",
+    "#F2A541",
+    "#FBE7A8",
+    "#B8AD98",
 ]
 chartSequentialColors = [
-    "#17223B",
-    "#242C47",
-    "#3A374C",
-    "#574247",
-    "#784D3D",
-    "#9C5A2E",
-    "#BD6C1F",
-    "#DC8414",
-    "#F2A322",
-    "#FDE68A",
+    "#15132B",
+    "#2A2248",
+    "#4A3178",
+    "#6D4BC4",
+    "#8A6414",
+    "#B8862A",
+    "#C9962F",
+    "#E9B949",
+    "#F2C14E",
+    "#FBE7A8",
 ]
-dataframeBorderColor = "#24324D"
-dataframeHeaderBackgroundColor = "#162238"
-dataframeHeaderTextColor = "#CBD5E1"
+dataframeBorderColor = "#3B3154"
+dataframeHeaderBackgroundColor = "#1E1B3A"
+dataframeHeaderTextColor = "#F2C14E"
 
 [theme.sidebar]
 paddingTop = "1rem"
-paddingBottom = "1.5rem"
-backgroundColor = "#0A101D"
-secondaryBackgroundColor = "#131E34"
-codeBackgroundColor = "#131E34"
-textColor = "#F8FAFC"
-borderColor = "#22304A"
-primaryColor = "#B45309"
-linkColor = "#FBBF24"
+paddingBottom = "2rem"
+backgroundColor = "#15132B"
+secondaryBackgroundColor = "#1E1B3A"
+codeBackgroundColor = "#1E1B3A"
+textColor = "#F6EEDC"
+borderColor = "#3B3154"
+primaryColor = "#E9B949"
+linkColor = "#F2C14E"
