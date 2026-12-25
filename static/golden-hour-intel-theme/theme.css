@@ -105,7 +105,7 @@
   --ghi-glow-purple: 0 0 0 1px rgba(180,156,255,0.40), 0 0 26px rgba(139,108,255,0.32);
   --ghi-glow-teal: 0 0 18px rgba(79,209,181,0.35);
 
-  --ghi-app-bg-image: url("./art/golden-hour-city-app-background.png");
+  --ghi-app-bg-image: url("./art/golden-hour-bid-promenade.jpeg");
   --ghi-app-bg-opacity: 0.28;
 }
 
@@ -149,7 +149,7 @@
   --ghi-glow-purple: 0 0 0 1px rgba(91,63,176,0.35), 0 6px 22px rgba(91,63,176,0.18);
   --ghi-glow-teal: 0 0 16px rgba(11,110,94,0.20);
 
-  --ghi-app-bg-image: url("./art/golden-hour-city-app-background.png");
+  --ghi-app-bg-image: url("./art/golden-hour-bid-promenade.jpeg");
   --ghi-app-bg-opacity: 0.10;
 }
 

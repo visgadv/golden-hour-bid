@@ -41,7 +41,7 @@ def apply_golden_hour_bid_theme(
             .replace('url("./art/', f'url("{THEME_STATIC_URL}/art/')
         )
 
-    bg_art_file = "golden-hour-city-wallpaper.jpeg"
+    bg_art_file = "golden-hour-bid-promenade.jpeg"
     pattern_file = "golden-hour-intel-pattern-tile-light.svg" if is_light else "golden-hour-intel-pattern-tile.svg"
 
     mode_root_overrides = (
@@ -52,9 +52,9 @@ def apply_golden_hour_bid_theme(
             --ghi-bg-elevated:   #FFFDF7;
             --ghi-surface:       #FFFFFF;
             --ghi-surface-2:     #F3EAD6;
-            --ghi-surface-glass: rgba(255, 253, 247, 0.84);
-            --ghi-border:        rgba(122, 84, 16, 0.22);
-            --ghi-border-strong: rgba(122, 84, 16, 0.45);
+            --ghi-surface-glass: rgba(255, 253, 247, 0.88);
+            --ghi-border:        rgba(122, 84, 16, 0.24);
+            --ghi-border-strong: rgba(122, 84, 16, 0.48);
             --ghi-text:          #1C1830;
             --ghi-muted:         #5E5670;
             --ghi-primary:       #7A5410;
@@ -71,13 +71,14 @@ def apply_golden_hour_bid_theme(
             --ghi-link:          #7A5410;
             --ghi-gradient-gold: linear-gradient(135deg, #F6D98A 0%, #E2B450 45%, #B8862A 75%, #E2B450 100%);
             --ghi-gradient-gold-text: linear-gradient(180deg, #9A6E1C 0%, #7A5410 55%, #5F400A 100%);
-            --ghi-gradient-hero-overlay: linear-gradient(90deg, rgba(251,246,234,0.95) 0%, rgba(251,246,234,0.80) 44%, rgba(251,246,234,0.22) 78%, rgba(251,246,234,0.42) 100%);
+            --ghi-gradient-hero-overlay: linear-gradient(90deg, rgba(251,246,234,0.96) 0%, rgba(251,246,234,0.84) 44%, rgba(251,246,234,0.28) 76%, rgba(251,246,234,0.44) 100%);
             --ghi-shadow-sm: 0 1px 2px rgba(60,40,10,0.10);
             --ghi-shadow-md: 0 8px 24px rgba(60,40,10,0.12);
             --ghi-shadow-lg: 0 24px 60px rgba(60,40,10,0.16);
             --ghi-glow-gold: 0 0 0 1px rgba(184,134,42,0.40), 0 6px 22px rgba(184,134,42,0.22);
             --ghi-app-bg-image: url("{THEME_STATIC_URL}/art/{bg_art_file}");
-            --ghi-app-bg-opacity: 0.16;
+            --ghi-app-bg-opacity: 0.34;
+            --ghi-app-scrim: linear-gradient(180deg, rgba(251,246,234,0.78) 0%, rgba(251,246,234,0.70) 48%, rgba(251,246,234,0.82) 100%);
             --ghi-pattern-image: url("{THEME_STATIC_URL}/art/{pattern_file}");
         }}
         """
@@ -86,7 +87,8 @@ def apply_golden_hour_bid_theme(
         :root {{
             color-scheme: dark;
             --ghi-app-bg-image: url("{THEME_STATIC_URL}/art/{bg_art_file}");
-            --ghi-app-bg-opacity: 0.28;
+            --ghi-app-bg-opacity: 0.42;
+            --ghi-app-scrim: linear-gradient(180deg, rgba(11,10,26,0.74) 0%, rgba(11,10,26,0.66) 50%, rgba(11,10,26,0.80) 100%);
             --ghi-pattern-image: url("{THEME_STATIC_URL}/art/{pattern_file}");
         }}
         """
@@ -111,7 +113,8 @@ def apply_golden_hour_bid_theme(
         z-index: 0;
         background-image: var(--ghi-app-bg-image);
         background-size: cover;
-        background-position: center center;
+        background-position: center 65%;
+        background-attachment: fixed;
         opacity: var(--ghi-app-bg-opacity);
         pointer-events: none;
     }
@@ -121,8 +124,9 @@ def apply_golden_hour_bid_theme(
         inset: 0;
         z-index: 0;
         background:
-            radial-gradient(60% 45% at 85% -5%, rgba(242,193,78,0.16), transparent 70%),
-            radial-gradient(50% 40% at 0% 100%, rgba(139,108,255,0.14), transparent 70%);
+            radial-gradient(60% 45% at 85% -5%, rgba(242,193,78,0.14), transparent 70%),
+            radial-gradient(50% 40% at 0% 100%, rgba(139,108,255,0.12), transparent 70%),
+            var(--ghi-app-scrim);
         pointer-events: none;
     }
     [data-testid="stAppViewContainer"] > .main,
@@ -195,9 +199,11 @@ def apply_golden_hour_bid_theme(
         color: var(--ghi-muted) !important;
     }
 
-    /* Bordered cards / containers */
+    /* Bordered cards / containers (frosted legibility over promenade scrim) */
     [data-testid="stVerticalBlockBorderWrapper"] {
-        background: color-mix(in srgb, var(--ghi-surface) 92%, transparent) !important;
+        background: color-mix(in srgb, var(--ghi-surface) 94%, transparent) !important;
+        backdrop-filter: blur(8px) saturate(1.1);
+        -webkit-backdrop-filter: blur(8px) saturate(1.1);
         border-color: var(--ghi-border) !important;
         border-radius: var(--ghi-radius-lg) !important;
         box-shadow: var(--ghi-shadow-md) !important;
@@ -343,7 +349,7 @@ def apply_golden_hour_bid_theme(
         width: 100%;
         height: 100%;
         object-fit: cover;
-        object-position: center 55%;
+        object-position: center 68%;
     }
     .ghi-hero-banner::before {
         content: "";
