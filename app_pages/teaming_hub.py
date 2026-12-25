@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from core import db
+from core.docx_export import build_teaming_doc_docx_bytes
 from core.teaming_engine import (
     detect_opportunity_gaps,
     evaluate_far_52_219_14,
@@ -145,6 +146,53 @@ with col_roster:
                     db.delete_teaming_deal(int(to_remove), workspace_id=ws_id)
                     st.toast("Partner removed from team.")
                     st.rerun()
+
+            selected_deal_row = deals_df.loc[deals_df["id"] == int(to_remove)].iloc[0].to_dict()
+            all_partners_lookup = cached_teaming_partners(ws_id)
+            p_match = all_partners_lookup.loc[all_partners_lookup["id"] == int(selected_deal_row["partner_id"])]
+            partner_full = p_match.iloc[0].to_dict() if not p_match.empty else selected_deal_row
+
+            def _export_teaming_doc(doc_kind: str) -> bytes:
+                audit_rec = db.log_audit_event(
+                    ws_id,
+                    "export_teaming_docx",
+                    "teaming_deal",
+                    f"{opp_id}:{selected_deal_row['partner_id']}:{doc_kind}",
+                    metadata={
+                        "doc_type": doc_kind,
+                        "partner": selected_deal_row["company_name"],
+                        "workshare_pct": float(selected_deal_row["workshare_pct"]),
+                    },
+                )
+                return build_teaming_doc_docx_bytes(
+                    doc_kind,
+                    company,
+                    partner_full,
+                    opp,
+                    user_role=user_role or "Prime",
+                    workshare_pct=float(selected_deal_row["workshare_pct"]),
+                    far_summary=far_res["summary"],
+                    workspace_id=ws_id,
+                    audit_id=audit_rec["audit_id"],
+                )
+
+            with st.container(horizontal=True):
+                st.download_button(
+                    "Export Mutual NDA (.docx)",
+                    data=lambda: _export_teaming_doc("nda"),
+                    file_name=f"{opp['notice_id']}_{selected_deal_row['company_name'].replace(' ', '_')}_NDA.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    icon=":material/description:",
+                    key=f"dl_nda_docx_{opp_id}",
+                )
+                st.download_button(
+                    "Export Teaming Agreement (.docx)",
+                    data=lambda: _export_teaming_doc("ta"),
+                    file_name=f"{opp['notice_id']}_{selected_deal_row['company_name'].replace(' ', '_')}_Teaming_Agreement.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    icon=":material/gavel:",
+                    key=f"dl_ta_docx_{opp_id}",
+                )
 
 partners_df = cached_teaming_partners(ws_id)
 ranked_df = rank_teaming_partners(partners_df, company, opp)

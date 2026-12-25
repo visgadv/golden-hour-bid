@@ -6,7 +6,7 @@ import os
 
 import streamlit as st
 
-from core import ai_engine, auth, db, govcon_apis
+from core import ai_engine, alerts, auth, db, govcon_apis
 from core.rfp_shredder import MAX_PDF_PAGES, MAX_UPLOAD_MB
 from core.scoring import calculate_wrap_multiplier
 from core.ui_helpers import (
@@ -338,7 +338,17 @@ with col_ops:
         card_header("Pre-deploy persistence & security diagnostics", "Live Railway / production readiness checks")
         auth_active = bool(os.environ.get("GHB_ACCESS_KEY") or os.environ.get("GHB_WORKSPACE_KEYS"))
         gemini_cfg = ai_engine.get_gemini_config()
+        alert_ch = alerts.get_alert_channel_status()
         chain_ok, chain_count, chain_msg = db.verify_audit_chain(ws_id)
+        alert_label = (
+            ":green-badge[Slack + SMTP Ready]"
+            if (alert_ch["slack"] and alert_ch["smtp"])
+            else (
+                ":blue-badge[Slack Ready]"
+                if alert_ch["slack"]
+                else (":blue-badge[SMTP Ready]" if alert_ch["smtp"] else ":gray-badge[.eml Draft Ready · Set SLACK_WEBHOOK_URL / SMTP_*]")
+            )
+        )
         st.table(
             {
                 ":material/folder_open: SQLite DB path": f"`{diag['db_path']}`",
@@ -347,6 +357,7 @@ with col_ops:
                 ":material/upload_file: RFP upload guardrail": f"Max **{MAX_UPLOAD_MB} MB** · Max **{MAX_PDF_PAGES} pages**",
                 ":material/shield: Access-key gate": ":green-badge[Enabled (Per-Workspace Scope)]" if auth_active else (":red-badge[Fail-Closed in Prod — Set GHB_WORKSPACE_KEYS]" if auth.is_production_env() else ":orange-badge[Open locally — set GHB_WORKSPACE_KEYS before public deploy]"),
                 ":material/auto_awesome: Gemini AI (Draft / OCR / Help)": f":green-badge[Enabled ({gemini_cfg['model']})]" if gemini_cfg else ":gray-badge[Optional — set GEMINI_API_KEY]",
+                ":material/notifications: Capture alert channels": alert_label,
                 ":material/fact_check: Audit hash chain": f":green-badge[{chain_msg}]" if chain_ok else f":red-badge[{chain_msg}]",
                 ":material/wb_twilight: Demo Mode flag": ":blue-badge[Allowed]" if diag["demo_allowed"] else ":gray-badge[Disabled in prod]",
             },

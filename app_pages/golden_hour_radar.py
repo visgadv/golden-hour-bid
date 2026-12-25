@@ -6,7 +6,7 @@ from datetime import date, timedelta
 
 import streamlit as st
 
-from core import db, govcon_apis
+from core import alerts, db, govcon_apis
 from core.ics_export import build_opportunity_ics
 from core.scoring import compute_golden_hour_urgency
 from core.ui_helpers import (
@@ -416,6 +416,65 @@ with st.grid(4, gap="medium"):
         height="stretch",
         help="Notices with a response deadline in the next 14 days.",
     )
+
+# --- Automated Capture Alerts & Push Digest ---
+alert_exp = st.expander(
+    f"Capture alerts & executive digest ({urgent_count} closing <=14d)",
+    icon=":material/notifications:",
+    expanded=False,
+    on_change="rerun",
+)
+if alert_exp.open:
+    digest = alerts.build_workspace_alert_digest(ws_id)
+    ch_status = alerts.get_alert_channel_status()
+    alert_exp.code(digest["text_body"], language="text")
+    ac1, ac2 = alert_exp.columns(2)
+    recipient_email = ac1.text_input(
+        "Digest recipient email",
+        placeholder="capture-lead@yourcompany.com",
+        key=f"radar_alert_email_{ws_id}",
+    )
+    custom_webhook = ac2.text_input(
+        "Slack webhook URL (optional override)",
+        type="password",
+        placeholder="Uses SLACK_WEBHOOK_URL env var if blank",
+        key=f"radar_alert_slack_{ws_id}",
+    )
+    with alert_exp.container(horizontal=True):
+        st.download_button(
+            "Download .eml draft",
+            data=lambda: alerts.build_alert_eml_bytes(digest, recipient_email),
+            file_name=f"ghb_{ws_id}_capture_digest.eml",
+            mime="message/rfc822",
+            icon=":material/mail:",
+            key=f"radar_dl_eml_{ws_id}",
+        )
+        if st.button(
+            "Send to Slack",
+            type="secondary",
+            icon=":material/send:",
+            disabled=is_read_only_demo() or (not ch_status["slack"] and not custom_webhook.strip()),
+            key=f"radar_send_slack_{ws_id}",
+        ):
+            if guard_writable("Sending Slack alert"):
+                ok_s, msg_s = alerts.send_slack_alert(digest, ws_id, webhook_url=custom_webhook.strip() or None)
+                if ok_s:
+                    alert_exp.success(msg_s, title="Slack delivered")
+                else:
+                    alert_exp.warning(msg_s, title="Slack notice")
+        if st.button(
+            "Send SMTP email",
+            type="secondary",
+            icon=":material/forward_to_inbox:",
+            disabled=is_read_only_demo() or not ch_status["smtp"],
+            key=f"radar_send_smtp_{ws_id}",
+        ):
+            if guard_writable("Sending email digest"):
+                ok_e, msg_e = alerts.send_smtp_alert(digest, ws_id, recipient_email)
+                if ok_e:
+                    alert_exp.success(msg_e, title="Email sent")
+                else:
+                    alert_exp.warning(msg_e, title="SMTP notice")
 
 # --- Interactive Pipeline Table with Side-Drawer Action & .ics Export ---
 with st.container(border=True):

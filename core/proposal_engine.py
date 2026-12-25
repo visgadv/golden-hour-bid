@@ -370,3 +370,166 @@ def build_capability_pdf_bytes(
 
     doc.build(story, onFirstPage=_draw_page_chrome, onLaterPages=_draw_page_chrome)
     return buf.getvalue()
+
+
+def build_executive_gate_brief_pdf(
+    company: dict[str, Any],
+    opp: dict[str, Any],
+    scores: dict[str, int],
+    pwin: float,
+    recommendation: str,
+    rationale: str,
+    ptw_summary: dict[str, float],
+    *,
+    workspace_id: str = "default",
+    audit_id: str = "",
+) -> bytes:
+    """Render a boardroom-ready 1-2 page Capture Review Board (Bid/No-Bid + PTW) Executive Brief PDF."""
+    buf = io.BytesIO()
+    sol_id = _strip_decorative_chrome(str(opp.get("notice_id", "UNSPECIFIED")))
+    safe_ws = _strip_decorative_chrome(workspace_id)
+    digest = compute_content_sha256(f"{safe_ws}|{sol_id}|{pwin:.1f}|{recommendation}|{rationale}")[:16]
+    audit_suffix = f" · Audit: {_strip_decorative_chrome(audit_id)}" if audit_id else ""
+
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=letter,
+        leftMargin=0.65 * inch,
+        rightMargin=0.65 * inch,
+        topMargin=0.6 * inch,
+        bottomMargin=0.7 * inch,
+        title=f"Capture Gate Brief — {sol_id}",
+        subject=f"Workspace={safe_ws};GateVerdict={recommendation};PWin={pwin:.1f}%;SHA256={digest}",
+    )
+
+    def _draw_chrome(canvas: Any, _doc: Any) -> None:
+        canvas.saveState()
+        canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
+        canvas.setLineWidth(0.5)
+        canvas.line(0.65 * inch, 0.52 * inch, letter[0] - 0.65 * inch, 0.52 * inch)
+        canvas.setFont("Helvetica", 7.2)
+        canvas.setFillColor(colors.HexColor("#475569"))
+        canvas.drawString(
+            0.65 * inch,
+            0.36 * inch,
+            f"Capture Review Board Brief | Workspace: {safe_ws} | Solicitation: {sol_id} | SHA256: {digest}{audit_suffix}",
+        )
+        canvas.drawRightString(
+            letter[0] - 0.65 * inch,
+            0.36 * inch,
+            f"Page {canvas.getPageNumber()} · {date.today().isoformat()}",
+        )
+        canvas.restoreState()
+
+    styles = getSampleStyleSheet()
+    amber = colors.HexColor("#8A6414")
+    dark = colors.HexColor("#15132B")
+    cream = colors.HexColor("#FBF6EA")
+
+    title_style = ParagraphStyle("GateTitle", parent=styles["Heading1"], fontSize=16.5, textColor=dark, spaceAfter=4)
+    sub_style = ParagraphStyle("GateSub", parent=styles["Normal"], fontSize=9, textColor=amber, spaceAfter=10)
+    h2_style = ParagraphStyle("GateH2", parent=styles["Heading2"], fontSize=11, textColor=amber, spaceBefore=10, spaceAfter=4)
+    body_style = ParagraphStyle("GateBody", parent=styles["Normal"], fontSize=9.2, leading=13, textColor=dark, spaceAfter=5)
+
+    def _xml_safe(s: Any) -> str:
+        return _strip_decorative_chrome(str(s or "")).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    est_val = float(opp.get("estimated_value") or 0.0)
+    risk_adj = est_val * (pwin / 100.0)
+    ceil_val = float(opp.get("incumbent_ceiling") or 0.0)
+    ob_val = float(opp.get("incumbent_obligated") or 0.0)
+    burn_pct = (ob_val / ceil_val * 100.0) if ceil_val > 0 else 0.0
+
+    story: list[Any] = [
+        Paragraph(f"Executive Capture Gate Brief — {_xml_safe(opp.get('title', sol_id))}", title_style),
+        Paragraph(
+            f"Offeror: {_xml_safe(company.get('company_name'))} · Solicitation: {_xml_safe(sol_id)} · "
+            f"Agency: {_xml_safe(opp.get('agency'))} · Verdict: <b>{_xml_safe(recommendation)} ({pwin:.1f}% PWin)</b>",
+            sub_style,
+        ),
+    ]
+
+    kpi_tbl = Table(
+        [
+            ["Gate Verdict", "Weighted PWin", "Est. Ceiling", "Risk-Adj. Value", "PTW Proposed"],
+            [
+                _strip_decorative_chrome(recommendation),
+                f"{pwin:.1f}%",
+                f"${est_val/1e6:.2f}M",
+                f"${risk_adj/1e6:.2f}M",
+                f"${float(ptw_summary.get('multi_year_total', 0.0))/1e6:.2f}M",
+            ],
+        ],
+        colWidths=[1.55 * inch, 1.15 * inch, 1.3 * inch, 1.45 * inch, 1.75 * inch],
+    )
+    kpi_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), dark),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("BACKGROUND", (0, 1), (-1, 1), cream),
+                ("FONTNAME", (0, 0), (-1, 1), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, 0), 8),
+                ("FONTSIZE", (0, 1), (-1, 1), 10),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#C9962F")),
+                ("PADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    story.append(kpi_tbl)
+    story.append(Spacer(1, 8))
+
+    story.append(Paragraph("1. 8-Factor Bid / No-Bid Scorecard", h2_style))
+    score_rows = [["Capture Factor", "Score (1-5)", "Capture Factor", "Score (1-5)"]]
+    items = list(scores.items())
+    for i in range(0, len(items), 2):
+        k1, v1 = items[i]
+        k2, v2 = items[i + 1] if i + 1 < len(items) else ("", "")
+        score_rows.append(
+            [
+                k1.replace("_", " ").title(),
+                f"{v1} / 5",
+                k2.replace("_", " ").title() if k2 else "",
+                f"{v2} / 5" if k2 else "",
+            ]
+        )
+    s_tbl = Table(score_rows, colWidths=[2.6 * inch, 1.0 * inch, 2.6 * inch, 1.0 * inch])
+    s_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), dark),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, -1), 8.2),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("PADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+    story.append(s_tbl)
+
+    story.append(Paragraph("2. Executive Rationale & Shaping Plan", h2_style))
+    story.append(Paragraph(_xml_safe(rationale or "No executive rationale entered yet."), body_style))
+    story.append(Paragraph(f"<b>Shaping Moves:</b> {_xml_safe(opp.get('shaping_actions') or 'Schedule OSDBU & PM discovery call.')}", body_style))
+
+    story.append(Paragraph("3. Incumbent Vulnerability & Price-to-Win Positioning", h2_style))
+    story.append(
+        Paragraph(
+            f"<b>Incumbent:</b> {_xml_safe(opp.get('incumbent_name') or 'New Requirement')} "
+            f"({_xml_safe(opp.get('incumbent_contract_id') or 'N/A')}) | "
+            f"<b>Ceiling Burn:</b> {burn_pct:.1f}% | "
+            f"<b>Wrap Multiplier:</b> {float(ptw_summary.get('wrap_multiplier', 0.0)):.3f}x | "
+            f"<b>Prime Share:</b> {float(ptw_summary.get('prime_share_pct', 0.0)):.1f}% (FAR 52.219-14 Floor: 50%)",
+            body_style,
+        )
+    )
+    story.append(
+        Paragraph(
+            f"<b>Vulnerability Signal:</b> {_xml_safe(opp.get('incumbent_vulnerability') or 'Unassessed.')}",
+            body_style,
+        )
+    )
+
+    doc.build(story, onFirstPage=_draw_chrome, onLaterPages=_draw_chrome)
+    return buf.getvalue()

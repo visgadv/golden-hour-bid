@@ -115,21 +115,23 @@ VISK_HELP_SYSTEM_PROMPT = (
     "1. Golden Hour Radar: Track early-stage Sources Sought, RFIs, Pre-Solicitations, Recompetes, and Active RFPs. "
     "Click Inspect on any row to open the Capture Brief drawer (edit fields, update capture status, delete test bids, "
     "or download 48h/24h VALARM .ics reminders). Use Live sync to pull expiring USASpending.gov awards (no key) or "
-    "SAM.gov notices (requires SAM_API_KEY). Export filtered pipeline CSV or .ics anytime.\n"
+    "SAM.gov notices (requires SAM_API_KEY). Export filtered pipeline CSV/.ics, and preview or send Slack/SMTP/.eml "
+    "Capture Alert Digests.\n"
     "2. Bid / No-Bid & Pricing: Score 8 weighted capture factors (1-5) to compute PWin and Go/No-Bid verdict, "
-    "inspect incumbent ceiling burn rate and agency small-business spend trends, and model compounding GovCon "
-    "indirect wrap rates (Fringe, Overhead, G&A, Fee) and BOE staffing against the IGCE Price-to-Win band.\n"
+    "export a boardroom Executive Gate Brief PDF, inspect incumbent ceiling burn rate and agency small-business spend "
+    "trends, and model compounding GovCon indirect wrap rates (Fringe, Overhead, G&A, Fee) and BOE staffing against IGCE.\n"
     "3. RFP Shredder & Compliance: Upload PDF/TXT solicitations (max 15 MB / 250 pages) or paste text to extract "
     "mandatory 'shall/must/required' items with deterministic [Page N] and FAR/DFARS clause citations. For scanned "
     "image-only PDFs, click 'Run Gemini Vision OCR' (when GEMINI_API_KEY is set) to extract text before shredding. "
     "Edit the compliance traceability matrix and export CSV.\n"
     "4. Teaming & Set-Aside Hub: Automatically detects 8(a)/SDVOSB/HUBZone/WOSB, clearance, and NAICS gaps, ranks "
-    "teaming partners by complementarity, tracks NDA/TA milestones, and runs live FAR 52.219-14 (50% Limitations "
-    "on Subcontracting + Similarly Situated Entity) compliance checks.\n"
+    "teaming partners by complementarity, tracks NDA/TA milestones, runs live FAR 52.219-14 (50% Limitations on "
+    "Subcontracting + Similarly Situated Entity) compliance checks, and exports pre-filled Mutual NDA & Teaming "
+    "Agreement Term Sheet Word (.docx) templates.\n"
     "5. Proposal Studio & Vault: Match CPARS past performance citations, build Feature-Benefit-Proof win themes, "
-    "draft or AI-enhance compliance-linked sections, and export ReportLab PDFs & Markdown. PDFs keep a diagonal "
-    "DRAFT watermark until explicitly saved in SQLite as 'Final Ready', and every export embeds a deterministic "
-    "SHA-256 digest and Audit ID.\n"
+    "draft or AI-enhance compliance-linked sections, run the Shipley Red-Team & Section M Grader (offline coverage + "
+    "optional Gemini SSEB critique), and export ReportLab PDFs, Microsoft Word (.docx), and Markdown. Exports keep "
+    "a DRAFT watermark until explicitly saved in SQLite as 'Final Ready', with embedded SHA-256 digests and Audit IDs.\n"
     "6. Company Profile & APIs: Configure UEI, CAGE, NAICS, clearances, default wrap rates, custom Visk avatar, "
     "SAM.gov API key, workspace switching, starter sample pipeline seeding, one-click workspace JSON backup, "
     "and SQLite WAL / hash-chained audit trail verification."
@@ -275,4 +277,157 @@ def enhance_proposal_draft_with_gemini(
         temperature=0.3,
         max_output_tokens=2200,
         timeout=60,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Shipley Deterministic + AI Red-Team Proposal Evaluator
+# ---------------------------------------------------------------------------
+
+_SHIPLEY_WEAK_BUZZWORDS = [
+    "world-class",
+    "best-in-class",
+    "synergy",
+    "seamless",
+    "cutting-edge",
+    "state-of-the-art",
+    "strive to",
+    "try to",
+    "hope to",
+    "various",
+    "etc.",
+]
+
+
+def evaluate_draft_red_team_deterministic(
+    draft_markdown: str,
+    compliance_df: pd.DataFrame,
+    top_pp: pd.DataFrame,
+) -> dict[str, Any]:
+    """Run an instant, deterministic Shipley Red-Team coverage & quality audit (works offline without API keys)."""
+    text = str(draft_markdown or "")
+    text_lower = text.lower()
+    words = re.findall(r"\b\w+\b", text)
+    word_count = len(words)
+
+    # 1. Mandatory compliance coverage check
+    total_reqs = len(compliance_df)
+    addressed_ids: list[str] = []
+    missing_rows: list[dict[str, str]] = []
+    if not compliance_df.empty:
+        for _, r in compliance_df.iterrows():
+            req_id = str(r.get("req_id") or "").strip()
+            req_txt = str(r.get("requirement_text") or "")
+            # Check explicit ref ID or strong keyword overlap (>= 3 distinctive 5+ char words)
+            sig_terms = [
+                w
+                for w in set(re.findall(r"[a-z0-9\-]{5,}", req_txt.lower()))
+                if w not in {"shall", "contractor", "government", "provide", "ensure", "within", "required", "must"}
+            ]
+            term_hits = sum(1 for t in sig_terms if t in text_lower)
+            if (req_id and req_id.lower() in text_lower) or (sig_terms and term_hits >= min(3, len(sig_terms))):
+                addressed_ids.append(req_id)
+            else:
+                missing_rows.append(
+                    {
+                        "req_id": req_id,
+                        "section": str(r.get("section") or ""),
+                        "risk_level": str(r.get("risk_level") or "Medium"),
+                        "source_citation": str(r.get("source_citation") or ""),
+                        "requirement_text": req_txt[:160],
+                    }
+                )
+
+    compliance_pct = (len(addressed_ids) / total_reqs * 100.0) if total_reqs > 0 else 100.0
+
+    # 2. Quantified proof & CPARS citation check
+    quant_matches = re.findall(r"(\d+(?:\.\d+)?%|\$\d+(?:\.\d+)?[MBK]?|\b\d+\s*(?:days?|months?|hours?|minutes?|SLAs?|applications?))", text, flags=re.IGNORECASE)
+    pp_cited = 0
+    if not top_pp.empty:
+        for _, r in top_pp.head(3).iterrows():
+            cnum = str(r.get("contract_number") or "").strip().lower()
+            if cnum and cnum in text_lower:
+                pp_cited += 1
+
+    # 3. Buzzword / weak-language flags
+    buzz_hits = [bw for bw in _SHIPLEY_WEAK_BUZZWORDS if bw in text_lower]
+
+    # Weighted 0-100 Shipley Readiness Score
+    score = 0.0
+    score += min(45.0, compliance_pct * 0.45)
+    score += min(20.0, len(quant_matches) * 4.0)
+    score += min(20.0, pp_cited * 10.0) if not top_pp.empty else 15.0
+    score += 15.0 if word_count >= 180 else (word_count / 180.0) * 15.0
+    score -= min(15.0, len(buzz_hits) * 3.0)
+    readiness = round(max(0.0, min(100.0, score)), 1)
+
+    if readiness >= 85.0 and not any(m["risk_level"] == "High" for m in missing_rows):
+        adjectival = "Outstanding"
+    elif readiness >= 72.0:
+        adjectival = "Good"
+    elif readiness >= 58.0:
+        adjectival = "Acceptable"
+    elif readiness >= 42.0:
+        adjectival = "Marginal"
+    else:
+        adjectival = "Unacceptable"
+
+    return {
+        "readiness_score": readiness,
+        "adjectival_rating": adjectival,
+        "word_count": word_count,
+        "total_reqs": total_reqs,
+        "addressed_count": len(addressed_ids),
+        "compliance_pct": round(compliance_pct, 1),
+        "quantified_proof_count": len(quant_matches),
+        "pp_cited_count": pp_cited,
+        "buzzword_hits": buzz_hits,
+        "missing_requirements": missing_rows,
+    }
+
+
+def run_ai_red_team_review(
+    section_name: str,
+    opp: dict[str, Any],
+    compliance_df: pd.DataFrame,
+    draft_markdown: str,
+    det_report: dict[str, Any],
+    gemini_cfg: dict[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Run a FAR Part 15 / Shipley Red-Team evaluator critique using Gemini (workspace-isolated)."""
+    cfg = gemini_cfg or get_gemini_config()
+    if not cfg:
+        return None, "Set GEMINI_API_KEY in Railway Variables to run deep AI Red-Team evaluator commentary."
+
+    missing_summary = "\n".join(
+        f"- [{m['req_id']}] ({m['risk_level']} risk | {m['source_citation']}): {m['requirement_text']}"
+        for m in det_report.get("missing_requirements", [])[:10]
+    ) or "All tracked requirements appear referenced."
+
+    system_prompt = (
+        "You are a Federal Source Selection Evaluation Board (SSEB) Chair & Shipley Red-Team Lead scoring a "
+        "proposal section under FAR Part 15. Be direct, specific, and evaluator-minded. Output clean Markdown with "
+        "4 concise sections: (1) Adjectival Rating & Verdict, (2) Strengths evaluators will credit, "
+        "(3) Weaknesses / Deficiencies (flag fatal compliance misses), and (4) Top 3 Concrete Rewrite Moves."
+    )
+    user_prompt = (
+        f"SECTION: {section_name}\n"
+        f"SOLICITATION: {opp.get('notice_id')} — {opp.get('title')} ({opp.get('agency')})\n"
+        f"SET-ASIDE: {opp.get('set_aside')} | CLEARANCE: {opp.get('clearance_required')}\n"
+        f"AUTOMATED PRE-CHECK: Readiness {det_report['readiness_score']}/100 ({det_report['adjectival_rating']}), "
+        f"Compliance Coverage {det_report['addressed_count']}/{det_report['total_reqs']}, "
+        f"Quantified Proof Points: {det_report['quantified_proof_count']}, "
+        f"Weak Buzzwords: {', '.join(det_report['buzzword_hits']) or 'None'}\n\n"
+        f"UNADDRESSED REQUIREMENTS FLAGGED:\n{missing_summary}\n\n"
+        f"DRAFT UNDER REVIEW:\n{draft_markdown[:5000]}"
+    )
+
+    return _call_gemini_rest(
+        system_prompt=system_prompt,
+        user_parts=[{"text": user_prompt}],
+        api_key=cfg["api_key"],
+        model=cfg["model"],
+        temperature=0.2,
+        max_output_tokens=1400,
+        timeout=50,
     )

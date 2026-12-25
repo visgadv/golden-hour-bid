@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from core import db
+from core.proposal_engine import build_executive_gate_brief_pdf
 from core.scoring import (
     SCORECARD_LABELS,
     build_pricing_summary,
@@ -115,7 +116,45 @@ if section == "Bid / No-Bid Gate":
 
     with col_result:
         with st.container(border=True):
-            card_header("Gate recommendation", "Weighted PWin & expected capture value")
+            gate_controls = card_header("Gate recommendation", "Weighted PWin & expected capture value")
+            live_rationale = str(existing.get("rationale") or "")
+
+            def _export_gate_brief() -> bytes:
+                boe_df = db.load_pricing_lines_df(opp_id, workspace_id=ws_id)
+                _, ptw_sum = build_pricing_summary(
+                    boe_df,
+                    float(company["fringe_rate"]),
+                    float(company["overhead_rate"]),
+                    float(company["ga_rate"]),
+                    float(company["target_fee"]),
+                )
+                audit_rec = db.log_audit_event(
+                    ws_id,
+                    "export_gate_brief_pdf",
+                    "bid_scorecard",
+                    str(opp_id),
+                    metadata={"notice_id": opp["notice_id"], "pwin_score": pwin_now, "verdict": rec_now},
+                )
+                return build_executive_gate_brief_pdf(
+                    company,
+                    opp,
+                    preview_scores,
+                    pwin_now,
+                    rec_now,
+                    live_rationale,
+                    ptw_sum,
+                    workspace_id=ws_id,
+                    audit_id=audit_rec["audit_id"],
+                )
+
+            gate_controls.download_button(
+                "Gate Brief PDF",
+                data=_export_gate_brief,
+                file_name=f"{opp['notice_id']}_Capture_Gate_Brief.pdf",
+                mime="application/pdf",
+                icon=":material/download:",
+                key=f"dl_gate_brief_{opp_id}",
+            )
             m1, m2 = st.columns(2)
             m1.metric("Probability of win", f"{pwin_now:.1f}%", rec_now, border=True, height="stretch")
             m2.metric("Risk-adjusted value", fmt_currency_m(expected_val), f"of {fmt_currency_m(float(opp['estimated_value']))}", border=True, height="stretch")

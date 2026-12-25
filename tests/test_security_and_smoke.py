@@ -459,7 +459,116 @@ class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
             self.assertTrue(bool(draft_md))
 
     # -----------------------------------------------------------------------
-    # 9. All 6 App Routes + Dark/Light Mode + Ask Visk Help AppTest Smoke Check
+    # 9. Enterprise Exports (.docx Proposal, NDA/TA, Gate Brief PDF), Red-Team & Alerts
+    # -----------------------------------------------------------------------
+    def test_docx_exports_red_team_gate_brief_and_alerts(self) -> None:
+        import xml.etree.ElementTree as ET
+        import zipfile
+        from core import ai_engine, alerts, db, docx_export, proposal_engine
+
+        opp = db.load_opportunities_df("default").iloc[0].to_dict()
+        company = db.get_company_profile("default")
+        pp = db.load_past_performance_df("default")
+        comp = db.load_compliance_df(int(opp["id"]), workspace_id="default")
+        partner = db.load_teaming_partners_df("default").iloc[0].to_dict()
+
+        # 1. Proposal .docx (unverified Final Ready MUST stay DRAFT watermarked)
+        docx_draft = docx_export.build_proposal_docx_bytes(
+            company,
+            opp,
+            pp,
+            comp,
+            ["Theme 1"],
+            "## Technical Approach\nOur world-class team delivers 99.9% uptime.",
+            section_name="Vol I — Technical",
+            workspace_id="default",
+            draft_status="Final Ready",
+            approved_verified=False,
+            audit_id="GHB-000010",
+        )
+        with zipfile.ZipFile(io.BytesIO(docx_draft)) as zf:
+            doc_xml = zf.read("word/document.xml").decode("utf-8")
+            hdr_xml = zf.read("word/header1.xml").decode("utf-8")
+            ftr_xml = zf.read("word/footer1.xml").decode("utf-8")
+            # Confirm valid XML parsing
+            ET.fromstring(doc_xml)
+            ET.fromstring(hdr_xml)
+            ET.fromstring(ftr_xml)
+            self.assertIn("DRAFT — UNAPPROVED", hdr_xml)
+            self.assertIn("GHB-000010", ftr_xml)
+
+        # 2. Mutual NDA & FAR 52.219-14 Teaming Agreement .docx
+        for kind, expected_phrase in [("nda", "Mutual Non-Disclosure"), ("ta", "Teaming Agreement Term Sheet")]:
+            tdoc = docx_export.build_teaming_doc_docx_bytes(
+                kind,
+                company,
+                partner,
+                opp,
+                user_role="Prime",
+                workshare_pct=30.0,
+                far_summary="Compliant with FAR 52.219-14: 70.0% >= 50%",
+                workspace_id="default",
+                audit_id="GHB-000011",
+            )
+            with zipfile.ZipFile(io.BytesIO(tdoc)) as zf:
+                body = zf.read("word/document.xml").decode("utf-8")
+                ET.fromstring(body)
+                self.assertIn(expected_phrase, body)
+                self.assertIn(partner["company_name"], body)
+
+        # 3. Shipley Deterministic Red-Team Grader + Mocked Gemini Critique
+        rt = ai_engine.evaluate_draft_red_team_deterministic(
+            "We deliver world-class synergy with 99.9% SLA.", comp, pp
+        )
+        self.assertIn("world-class", rt["buzzword_hits"])
+        self.assertGreaterEqual(rt["readiness_score"], 0.0)
+        self.assertIn(rt["adjectival_rating"], {"Outstanding", "Good", "Acceptable", "Marginal", "Unacceptable"})
+
+        mock_rt_resp = MagicMock()
+        mock_rt_resp.status_code = 200
+        mock_rt_resp.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "## Verdict: Acceptable\nAdd CPARS citations."}]}}]
+        }
+        with patch("core.ai_engine.requests.post", return_value=mock_rt_resp):
+            rt_md, rt_err = ai_engine.run_ai_red_team_review(
+                "Vol I", opp, comp, "Draft body", rt, gemini_cfg={"api_key": "AIza_TEST", "model": "gemini-3.8-flash"}
+            )
+            self.assertIsNone(rt_err)
+            self.assertIn("Acceptable", rt_md or "")
+
+        # 4. Executive Capture Gate Brief PDF
+        gate_pdf = proposal_engine.build_executive_gate_brief_pdf(
+            company,
+            opp,
+            {"customer_intimacy": 5, "technical_fit": 4, "past_performance": 4, "incumbent_vulnerability": 4},
+            78.5,
+            "Strong Go",
+            "Strong VA OIT alignment.",
+            {"wrap_multiplier": 2.15, "multi_year_total": 18500000.0, "prime_share_pct": 72.0},
+            workspace_id="default",
+            audit_id="GHB-000012",
+        )
+        gate_text = "\n".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(gate_pdf)).pages)
+        self.assertIn("Strong Go", gate_text)
+        self.assertIn("78.5%", gate_text)
+        self.assertIn("GHB-000012", gate_text)
+
+        # 5. Workspace-Isolated Capture Alert Digest + .eml + Mocked Slack Delivery
+        digest = alerts.build_workspace_alert_digest("default")
+        self.assertIn("GOLDEN HOUR BID", digest["text_body"])
+        eml_bytes = alerts.build_alert_eml_bytes(digest, "bd@company.com")
+        self.assertIn(b"To: bd@company.com", eml_bytes)
+
+        mock_slack = MagicMock()
+        mock_slack.status_code = 200
+        with patch("core.alerts.requests.post", return_value=mock_slack):
+            ok_s, _ = alerts.send_slack_alert(digest, "default", webhook_url="https://hooks.slack.com/services/T/B/X")
+            self.assertTrue(ok_s)
+        audit_actions = set(db.load_audit_logs_df("default")["action"].tolist())
+        self.assertIn("alert_digest_sent", audit_actions)
+
+    # -----------------------------------------------------------------------
+    # 10. All 6 App Routes + Dark/Light Mode + Ask Visk Help AppTest Smoke Check
     # -----------------------------------------------------------------------
     def test_apptest_all_routes_render_cleanly(self) -> None:
         from streamlit.testing.v1 import AppTest

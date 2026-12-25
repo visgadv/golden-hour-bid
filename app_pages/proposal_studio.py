@@ -7,6 +7,7 @@ import json
 import streamlit as st
 
 from core import ai_engine, db
+from core.docx_export import build_proposal_docx_bytes
 from core.ics_export import build_opportunity_ics
 from core.proposal_engine import (
     build_capability_pdf_bytes,
@@ -243,6 +244,42 @@ if studio_view == "Proposal & Sources Sought Drafter":
                     audit_id=audit_rec["audit_id"],
                 )
 
+            def _export_docx() -> bytes:
+                persisted = db.get_saved_proposal_draft(opp_id, section_name, workspace_id=ws_id)
+                verified_final = (
+                    (not is_read_only_demo())
+                    and persisted is not None
+                    and str(persisted.get("status", "")).strip() == "Final Ready"
+                    and str(persisted.get("draft_markdown", "")) == draft_text
+                    and draft_status == "Final Ready"
+                )
+                audit_rec = db.log_audit_event(
+                    ws_id,
+                    "export_docx",
+                    "proposal_draft",
+                    f"{opp_id}:{section_name}",
+                    artifact_bytes=draft_text.encode("utf-8"),
+                    metadata={
+                        "notice_id": opp["notice_id"],
+                        "section_name": section_name,
+                        "draft_status": draft_status,
+                        "approved_verified": verified_final,
+                    },
+                )
+                return build_proposal_docx_bytes(
+                    company,
+                    opp,
+                    ranked_pp,
+                    compliance_df,
+                    themes_list,
+                    draft_text,
+                    section_name=section_name,
+                    workspace_id=ws_id,
+                    draft_status=draft_status,
+                    approved_verified=verified_final,
+                    audit_id=audit_rec["audit_id"],
+                )
+
             def _export_ics() -> bytes:
                 data = build_opportunity_ics([opp], workspace_id=ws_id)
                 db.log_audit_event(
@@ -314,6 +351,14 @@ if studio_view == "Proposal & Sources Sought Drafter":
                     key=f"dl_pdf_{opp_id}",
                 )
                 st.download_button(
+                    "Export Word (.docx)",
+                    data=_export_docx,
+                    file_name=f"{opp['notice_id']}_{'FINAL' if is_approved_persisted else 'DRAFT'}_Proposal.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    icon=":material/article:",
+                    key=f"dl_docx_{opp_id}",
+                )
+                st.download_button(
                     "Deadline .ics (48h/24h)",
                     data=_export_ics,
                     file_name=f"{opp['notice_id']}_deadline.ics",
@@ -351,6 +396,74 @@ if studio_view == "Proposal & Sources Sought Drafter":
                             st.badge(f"CPARS: {row['cpars_rating']}", color="green")
                             st.badge(row["role"], color="blue")
                         st.caption(f"{row['match_basis']} — {row['quantified_outcomes']}")
+
+        with st.container(border=True):
+            card_header(
+                "Shipley Red-Team & Section M grader",
+                "Instant compliance coverage check + FAR Part 15 SSEB AI critique.",
+                badge_text="Red Team",
+            )
+            det_rt = ai_engine.evaluate_draft_red_team_deterministic(draft_text, compliance_df, ranked_pp)
+            rt_c1, rt_c2, rt_c3 = st.columns(3)
+            rt_c1.metric("Readiness", f"{det_rt['readiness_score']:.0f}/100", det_rt["adjectival_rating"], border=True, height="stretch")
+            rt_c2.metric(
+                "Shall coverage",
+                f"{det_rt['addressed_count']}/{det_rt['total_reqs']}" if det_rt["total_reqs"] else "N/A",
+                f"{det_rt['compliance_pct']:.0f}%" if det_rt["total_reqs"] else "Shred RFP first",
+                border=True,
+                height="stretch",
+            )
+            rt_c3.metric(
+                "Proof density",
+                str(det_rt["quantified_proof_count"]),
+                f"{det_rt['pp_cited_count']} CPARS cited",
+                border=True,
+                height="stretch",
+            )
+            if det_rt["buzzword_hits"]:
+                st.warning(
+                    f"Weak Shipley buzzwords detected: `{', '.join(det_rt['buzzword_hits'])}`. Replace with quantified proof.",
+                    title="Buzzword flag",
+                )
+            if det_rt["missing_requirements"]:
+                with st.expander(f"Unaddressed requirements ({len(det_rt['missing_requirements'])})", expanded=False):
+                    st.dataframe(
+                        det_rt["missing_requirements"],
+                        hide_index=True,
+                        alt="Compliance requirements not yet referenced in the active proposal draft",
+                    )
+
+            rt_state_key = f"ai_red_team_{ws_id}_{opp_id}_{section_name}"
+            if st.button(
+                "Run AI Red-Team Critique (Gemini)",
+                icon=":material/fact_check:",
+                type="secondary",
+                width="stretch",
+                disabled=is_read_only_demo() or gemini_cfg is None,
+                key=f"run_rt_{opp_id}",
+            ):
+                if guard_writable("Running AI Red-Team review"):
+                    with st.spinner("SSEB Red-Team evaluator is grading your draft..."):
+                        rt_md, rt_err = ai_engine.run_ai_red_team_review(
+                            section_name, opp, compliance_df, draft_text, det_rt, gemini_cfg=gemini_cfg
+                        )
+                    if rt_err:
+                        st.error(rt_err, title="Red-Team review error")
+                    elif rt_md:
+                        st.session_state[rt_state_key] = rt_md
+                        db.log_audit_event(
+                            ws_id,
+                            "proposal_red_team_reviewed",
+                            "proposal_draft",
+                            f"{opp_id}:{section_name}",
+                            artifact_bytes=rt_md.encode("utf-8"),
+                            metadata={
+                                "readiness_score": det_rt["readiness_score"],
+                                "adjectival_rating": det_rt["adjectival_rating"],
+                            },
+                        )
+            if rt_state_key in st.session_state:
+                st.markdown(st.session_state[rt_state_key])
 
         with st.container(border=True):
             card_header("Live preview", "Formatted Markdown rendering")
