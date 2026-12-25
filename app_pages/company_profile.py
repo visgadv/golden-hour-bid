@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import secrets
 
 import streamlit as st
 
-from core import ai_engine, alerts, auth, db, govcon_apis
+from core import ai_engine, alerts, auth, billing, compliance_legal, db, govcon_apis, pg_adapter
 from core.rfp_shredder import MAX_PDF_PAGES, MAX_UPLOAD_MB
 from core.scoring import calculate_wrap_multiplier
 from core.ui_helpers import (
@@ -367,10 +368,201 @@ with col_ops:
                             st.error(str(exc), title="Invalid backup file")
 
     with st.container(border=True):
+        sub = db.get_workspace_subscription(ws_id)
+        plan_key = str(sub.get("plan_tier") or "trial")
+        plan_info = billing.PLAN_CATALOG.get(plan_key, billing.PLAN_CATALOG["trial"])
+        active_seats = db.count_active_workspace_seats(ws_id)
+        seat_limit = int(sub.get("seat_limit") or plan_info["seat_limit"])
+        card_header(
+            "Subscription, seats & Stripe billing",
+            f"Active plan: {plan_info['name']} · Status: {sub.get('status', 'trialing')} · Seats: {active_seats}/{seat_limit}",
+            badge_text=plan_info["name"],
+        )
+        bm1, bm2, bm3 = st.columns(3)
+        bm1.metric("Monthly tier", f"${plan_info['price_monthly_usd']:,}/mo" if plan_info["price_monthly_usd"] else "Trial", str(sub.get("status", "trialing")), border=True, height="stretch")
+        bm2.metric("Active team seats", f"{active_seats} / {seat_limit}", "Enforced automatically", border=True, height="stretch")
+        bm3.metric("Renewal / trial end", str(sub.get("current_period_end") or "Active"), f"Retention: {sub.get('data_retention_days', 365)}d", border=True, height="stretch")
+
+        if auth.can_manage_team() and not is_read_only_demo():
+            stripe_ready = billing.is_stripe_configured()
+            b_email = auth.current_user_email() or st.text_input(
+                "Billing email for Stripe receipt",
+                placeholder="billing@yourcompany.com",
+                key=f"billing_email_{ws_id}",
+            )
+            with st.container(horizontal=True):
+                if st.button("Upgrade to Growth ($1,495/mo · 5 seats)", type="primary", icon=":material/payments:", key=f"sub_growth_{ws_id}"):
+                    url, err = billing.create_checkout_session(ws_id, "growth", b_email)
+                    if err:
+                        st.info(err, title="Stripe Checkout configuration")
+                    elif url:
+                        st.link_button("Continue to Stripe Checkout (Growth)", url, type="primary")
+                if st.button("Upgrade to Enterprise ($2,995/mo · 25 seats)", type="secondary", icon=":material/workspace_premium:", key=f"sub_ent_{ws_id}"):
+                    url, err = billing.create_checkout_session(ws_id, "enterprise", b_email)
+                    if err:
+                        st.info(err, title="Stripe Checkout configuration")
+                    elif url:
+                        st.link_button("Continue to Stripe Checkout (Enterprise)", url, type="primary")
+                if sub.get("stripe_customer_id") and st.button("Manage Billing Portal", type="secondary", icon=":material/receipt_long:", key=f"sub_portal_{ws_id}"):
+                    p_url, p_err = billing.create_billing_portal_session(ws_id, str(sub["stripe_customer_id"]))
+                    if p_err:
+                        st.warning(p_err, title="Billing portal notice")
+                    elif p_url:
+                        st.link_button("Open Stripe Customer Portal", p_url)
+            if not stripe_ready:
+                st.caption("Configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_GROWTH`, and `STRIPE_PRICE_ENTERPRISE` in Railway Variables to activate live Stripe billing.")
+        else:
+            st.caption("Only workspace Admins can manage subscription billing and seat upgrades.")
+
+    if auth.can_manage_team() and not is_read_only_demo():
+        with st.container(border=True):
+            card_header(
+                "Team members & RBAC roles (zero-redeploy)",
+                "Provision named users with Admin, Capture Manager, Proposal Writer, or Reviewer roles inside this workspace.",
+            )
+            users_list = db.list_workspace_users(ws_id)
+            if users_list:
+                st.dataframe(
+                    [
+                        {
+                            "Full Name": u["full_name"],
+                            "Email": u["email"],
+                            "Role": u["role"],
+                            "Active": "Yes" if u["is_active"] else "Disabled",
+                            "Created": str(u["created_at"])[:10],
+                        }
+                        for u in users_list
+                    ],
+                    hide_index=True,
+                    alt="Workspace team members with RBAC roles and active seat status",
+                )
+            else:
+                st.caption("No named email logins provisioned yet for this workspace (currently using Workspace Key access).")
+
+            with st.expander("Add team member (seat-limit enforced)", expanded=False):
+                with st.form(f"add_ws_user_form_{ws_id}", clear_on_submit=True):
+                    uc1, uc2 = st.columns(2)
+                    u_name = uc1.text_input("Full name", placeholder="Taylor Brooks")
+                    u_email = uc2.text_input("Work email", placeholder="taylor@yourcompany.com")
+                    uc3, uc4 = st.columns(2)
+                    u_role = uc3.selectbox("RBAC role", list(db.VALID_USER_ROLES), index=2)
+                    gen_pw = secrets.token_urlsafe(12)
+                    u_pw = uc4.text_input("Temporary password (min 10 chars)", value=gen_pw)
+                    if st.form_submit_button("Create team member", type="primary", width="stretch"):
+                        try:
+                            created = db.create_workspace_user(ws_id, u_email, u_name, u_pw, role=u_role)
+                            st.session_state[f"last_invite_{ws_id}"] = (
+                                f"Welcome to Golden Hour Bid ({company.get('company_name', ws_id)})\n"
+                                f"Workspace: {ws_id} | Role: {created['role']}\n"
+                                f"Email: {created['email']}\n"
+                                f"Temporary Password: {u_pw}\n"
+                                f"Sign in via the 'Team Email Sign In' tab."
+                            )
+                            st.success(f"Added {created['email']} ({created['role']}).", title="Seat provisioned")
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc), title="Unable to add user")
+
+            if st.session_state.get(f"last_invite_{ws_id}"):
+                st.text_area("Copyable team invite", value=st.session_state[f"last_invite_{ws_id}"], height=110)
+
+            if users_list:
+                with st.expander("Update role, reset password, or deactivate user", expanded=False):
+                    u_map = {int(u["id"]): f"{u['full_name']} ({u['email']} · {u['role']})" for u in users_list}
+                    sel_uid = st.selectbox("Select user", options=list(u_map.keys()), format_func=lambda i: u_map[i], key=f"mod_u_sel_{ws_id}")
+                    sel_u = next(u for u in users_list if int(u["id"]) == int(sel_uid))
+                    mc1, mc2 = st.columns(2)
+                    new_u_role = mc1.selectbox(
+                        "Role",
+                        list(db.VALID_USER_ROLES),
+                        index=list(db.VALID_USER_ROLES).index(sel_u["role"]) if sel_u["role"] in db.VALID_USER_ROLES else 2,
+                        key=f"mod_u_role_{ws_id}_{sel_uid}",
+                    )
+                    new_u_active = mc2.toggle("Active seat", value=bool(sel_u["is_active"]), key=f"mod_u_act_{ws_id}_{sel_uid}")
+                    reset_pw_val = st.text_input("Optional new password (leave blank to keep)", type="password", key=f"mod_u_pw_{ws_id}_{sel_uid}")
+                    if st.button("Save user changes", type="secondary", key=f"mod_u_save_{ws_id}_{sel_uid}"):
+                        try:
+                            db.update_workspace_user_role_or_status(
+                                int(sel_uid),
+                                workspace_id=ws_id,
+                                role=new_u_role,
+                                is_active=new_u_active,
+                                new_password=reset_pw_val.strip() or None,
+                            )
+                            st.success("User updated.", title="Team updated")
+                            st.rerun()
+                        except (ValueError, PermissionError) as exc:
+                            st.error(str(exc), title="Update blocked")
+
+    with st.container(border=True):
+        card_header(
+            "GovCon Trust Center — Terms, Privacy, SLA & Data Retention",
+            f"100% customer data ownership · Zero-training AI guarantee · Terms v{compliance_legal.CURRENT_TERMS_VERSION}",
+        )
+        sub_legal = db.get_workspace_subscription(ws_id)
+        with st.expander("View Terms of Service, Privacy, Zero-Training AI & SLA summary", expanded=False):
+            for sec_title, sec_body in compliance_legal.TRUST_SUMMARY_SECTIONS.items():
+                st.markdown(f"**{sec_title}**")
+                st.caption(sec_body)
+
+        st.download_button(
+            "Download GovCon Trust & DPA Brief (.md)",
+            data=lambda: compliance_legal.build_trust_and_dpa_markdown(
+                ws_id,
+                str(company.get("company_name", ws_id)),
+                int(sub_legal.get("data_retention_days", 365)),
+            ),
+            file_name=f"ghb_{ws_id}_trust_dpa_brief.md",
+            mime="text/markdown",
+            icon=":material/verified_user:",
+            key=f"dl_trust_brief_{ws_id}",
+        )
+
+        if auth.can_manage_team() and not is_read_only_demo():
+            ret_labels = list(compliance_legal.RETENTION_OPTIONS_DAYS.keys())
+            cur_days = int(sub_legal.get("data_retention_days", 365))
+            cur_idx = next((i for i, k in enumerate(ret_labels) if compliance_legal.RETENTION_OPTIONS_DAYS[k] == cur_days), 2)
+            rc1, rc2 = st.columns([3, 1], vertical_alignment="bottom")
+            chosen_ret = rc1.selectbox("Workspace data retention policy", ret_labels, index=cur_idx, key=f"ret_sel_{ws_id}")
+            if rc2.button("Save policy", type="secondary", width="stretch", key=f"ret_save_{ws_id}"):
+                db.update_workspace_retention_and_terms(
+                    ws_id, data_retention_days=compliance_legal.RETENTION_OPTIONS_DAYS[chosen_ret]
+                )
+                st.toast("Data retention policy updated.")
+                st.rerun()
+
+            with st.expander("Danger zone — Right-to-Delete (purge all workspace bid data)", expanded=False):
+                st.caption(
+                    f"Permanently deletes all opportunities, scorecards, pricing, compliance items, teaming partners, "
+                    f"CPARS citations, proposal drafts, and custom avatars in `{ws_id}`. Audit log deletion certificate is preserved."
+                )
+                confirm_slug = st.text_input(
+                    f"Type `{ws_id}` to confirm permanent data purge",
+                    key=f"purge_confirm_input_{ws_id}",
+                )
+                if st.button(
+                    "Purge all workspace data",
+                    type="secondary",
+                    icon=":material/delete_forever:",
+                    disabled=confirm_slug.strip() != ws_id,
+                    key=f"purge_ws_btn_{ws_id}",
+                ):
+                    purged = db.purge_workspace_data(ws_id)
+                    st.session_state.pop("selected_opp_id", None)
+                    clear_data_cache()
+                    st.success(
+                        f"Purged {purged['opportunities_purged']} opportunities, {purged['partners_purged']} partners, "
+                        f"and {purged['past_performance_purged']} CPARS citations. Deletion certificate logged.",
+                        title="Workspace data purged",
+                    )
+                    st.rerun()
+
+    with st.container(border=True):
         card_header("Pre-deploy persistence & security diagnostics", "Live Railway / production readiness checks")
-        auth_active = bool(os.environ.get("GHB_ACCESS_KEY") or os.environ.get("GHB_WORKSPACE_KEYS"))
+        auth_active = auth.is_auth_gate_enabled()
         gemini_cfg = ai_engine.get_gemini_config()
         alert_ch = alerts.get_alert_channel_status()
+        storage_info = pg_adapter.get_storage_backend_info()
         chain_ok, chain_count, chain_msg = db.verify_audit_chain(ws_id)
         alert_label = (
             ":green-badge[Slack + SMTP Ready]"
@@ -383,11 +575,13 @@ with col_ops:
         )
         st.table(
             {
+                ":material/database: Storage backend": f":green-badge[{storage_info['label']}]" if storage_info["driver_ready"] else f":orange-badge[{storage_info['label']}]",
                 ":material/folder_open: SQLite DB path": f"`{diag['db_path']}`",
                 ":material/folder_open: Visk assets dir": f"`{db.resolve_assets_dir()}`",
                 ":material/verified: SQLite journal mode": f":green-badge[{diag['journal_mode']}]" if diag["journal_mode"] == "WAL" else diag["journal_mode"],
                 ":material/upload_file: RFP upload guardrail": f"Max **{MAX_UPLOAD_MB} MB** · Max **{MAX_PDF_PAGES} pages**",
-                ":material/shield: Access-key gate": ":green-badge[Enabled (Per-Workspace Scope)]" if auth_active else (":red-badge[Fail-Closed in Prod — Set GHB_WORKSPACE_KEYS]" if auth.is_production_env() else ":orange-badge[Open locally — set GHB_WORKSPACE_KEYS before public deploy]"),
+                ":material/shield: Access-key / RBAC gate": ":green-badge[Enabled (Per-Workspace + RBAC)]" if auth_active else (":red-badge[Fail-Closed in Prod — Set GHB_WORKSPACE_KEYS]" if auth.is_production_env() else ":orange-badge[Open locally — set GHB_WORKSPACE_KEYS before public deploy]"),
+                ":material/payments: Stripe billing": ":green-badge[Configured]" if billing.is_stripe_configured() else ":gray-badge[Optional — set STRIPE_SECRET_KEY]",
                 ":material/auto_awesome: Gemini AI (Draft / OCR / Help)": f":green-badge[Enabled ({gemini_cfg['model']})]" if gemini_cfg else ":gray-badge[Optional — set GEMINI_API_KEY]",
                 ":material/notifications: Capture alert channels": alert_label,
                 ":material/fact_check: Audit hash chain": f":green-badge[{chain_msg}]" if chain_ok else f":red-badge[{chain_msg}]",

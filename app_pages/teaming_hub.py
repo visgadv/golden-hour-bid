@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from core import db
+from core import auth, db
 from core.docx_export import build_teaming_doc_docx_bytes
 from core.teaming_engine import (
     detect_opportunity_gaps,
@@ -366,8 +366,15 @@ with st.container(border=True):
             if pm2.button("Edit", icon=":material/edit:", type="secondary", width="stretch", key=f"edit_partner_btn_{ws_id}"):
                 p_sel_row = ranked_df.loc[ranked_df["id"] == int(chosen_manage_pid)].iloc[0].to_dict()
                 edit_partner_dialog(p_sel_row)
-            if pm3.button("Delete", icon=":material/delete:", type="secondary", width="stretch", key=f"del_partner_btn_{ws_id}"):
-                if guard_writable("Deleting partner"):
+            if pm3.button(
+                "Delete",
+                icon=":material/delete:",
+                type="secondary",
+                width="stretch",
+                disabled=not auth.can_delete_records(),
+                key=f"del_partner_btn_{ws_id}",
+            ):
+                if guard_writable("Deleting partner") and auth.can_delete_records():
                     db.delete_teaming_partner(int(chosen_manage_pid), workspace_id=ws_id)
                     clear_data_cache()
                     st.toast("Partner deleted from workspace directory.")

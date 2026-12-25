@@ -6,7 +6,7 @@ import json
 
 import streamlit as st
 
-from core import ai_engine, db
+from core import ai_engine, auth, db
 from core.docx_export import build_proposal_docx_bytes
 from core.ics_export import build_opportunity_ics
 from core.proposal_engine import (
@@ -25,6 +25,7 @@ from core.ui_helpers import (
     fmt_currency_m,
     guard_writable,
     is_read_only_demo,
+    is_read_only_session,
     opportunity_selector,
 )
 
@@ -74,7 +75,11 @@ if studio_view == "Proposal & Sources Sought Drafter":
             )
             c1, c2 = st.columns([2, 1], vertical_alignment="bottom")
             section_name = c1.selectbox("Document / volume section", section_choices, key=f"studio_sec_{opp_id}")
-            status_opts = ["Outline", "Pink Team", "Red Team", "Gold Team", "Final Ready"]
+            status_opts = (
+                ["Outline", "Pink Team", "Red Team", "Gold Team", "Final Ready"]
+                if auth.can_approve_final()
+                else ["Outline", "Pink Team", "Red Team", "Gold Team"]
+            )
             saved_draft = draft_map.get(section_name)
             default_status = saved_draft["status"] if saved_draft and saved_draft["status"] in status_opts else "Pink Team"
             draft_status = c2.selectbox(
@@ -82,7 +87,8 @@ if studio_view == "Proposal & Sources Sought Drafter":
                 status_opts,
                 index=status_opts.index(default_status),
                 key=f"studio_stat_{opp_id}",
-                disabled=is_read_only_demo(),
+                disabled=is_read_only_session(),
+                help="Only Admin and Capture Manager roles can sign off Final Ready to strip the DRAFT watermark.",
             )
 
             auto_themes = generate_win_themes(company, opp, ranked_pp)
@@ -329,19 +335,22 @@ if studio_view == "Proposal & Sources Sought Drafter":
                     type="primary",
                     icon=":material/save:",
                     key=f"save_draft_{opp_id}",
-                    disabled=is_read_only_demo(),
+                    disabled=is_read_only_session(),
                 ):
                     if guard_writable("Saving proposal draft"):
-                        audit_rec = db.save_proposal_draft(
-                            opp_id,
-                            section_name,
-                            themes_list,
-                            draft_text,
-                            draft_status,
-                            workspace_id=ws_id,
-                        )
-                        st.toast(f"Saved '{section_name}' ({draft_status}) · Audit {audit_rec['audit_id']}.")
-                        st.rerun()
+                        if draft_status == "Final Ready" and not auth.can_approve_final():
+                            st.error("Only Admin or Capture Manager roles may approve Final Ready.", title="Role restricted")
+                        else:
+                            audit_rec = db.save_proposal_draft(
+                                opp_id,
+                                section_name,
+                                themes_list,
+                                draft_text,
+                                draft_status,
+                                workspace_id=ws_id,
+                            )
+                            st.toast(f"Saved '{section_name}' ({draft_status}) · Audit {audit_rec['audit_id']}.")
+                            st.rerun()
                 st.download_button(
                     "Download Capability PDF",
                     data=_export_pdf,
@@ -617,8 +626,15 @@ else:
                 if mc2.button("Edit", icon=":material/edit:", type="secondary", width="stretch", key=f"edit_pp_btn_{ws_id}"):
                     sel_row = show_pp.loc[show_pp["id"] == int(chosen_pp_id)].iloc[0].to_dict()
                     edit_pp_dialog(sel_row)
-                if mc3.button("Delete", icon=":material/delete:", type="secondary", width="stretch", key=f"del_pp_btn_{ws_id}"):
-                    if guard_writable("Deleting past performance"):
+                if mc3.button(
+                    "Delete",
+                    icon=":material/delete:",
+                    type="secondary",
+                    width="stretch",
+                    disabled=not auth.can_delete_records(),
+                    key=f"del_pp_btn_{ws_id}",
+                ):
+                    if guard_writable("Deleting past performance") and auth.can_delete_records():
                         db.delete_past_performance(int(chosen_pp_id), workspace_id=ws_id)
                         clear_data_cache()
                         st.toast("Past performance citation deleted.")

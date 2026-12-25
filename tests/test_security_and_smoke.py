@@ -671,7 +671,110 @@ class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
         self.assertTrue(db.delete_teaming_partner(partner_id_after, workspace_id="ws_crud_a"))
 
     # -----------------------------------------------------------------------
-    # 11. All 6 App Routes + Dark/Light Mode + Ask Visk Help AppTest Smoke Check
+    # 11. SaaS Layer: Self-Serve Signup, RBAC, Seat Enforcement, Stripe Webhooks, PG & Purge
+    # -----------------------------------------------------------------------
+    def test_saas_signup_rbac_stripe_webhooks_postgres_and_purge(self) -> None:
+        import hashlib
+        import hmac
+        import json
+        import time
+        from core import billing, compliance_legal, db, pg_adapter
+
+        # 1. Self-serve signup creates isolated workspace + Admin user + 3-seat Trial + Terms log
+        admin_u = db.self_serve_signup_workspace(
+            "apex-gov",
+            "Apex GovCon LLC",
+            "ceo@apexgov.com",
+            "Jordan Rivera",
+            "StrongPass#2026!",
+            seed_starter=True,
+        )
+        self.assertEqual(admin_u["workspace_id"], "apex-gov")
+        self.assertEqual(admin_u["role"], "admin")
+        self.assertIsNotNone(db.authenticate_user_by_email("ceo@apexgov.com", "StrongPass#2026!"))
+        self.assertIsNone(db.authenticate_user_by_email("ceo@apexgov.com", "WrongPass#2026!"))
+
+        # Add 2 more seats up to Trial seat_limit=3
+        u2 = db.create_workspace_user("apex-gov", "writer@apexgov.com", "Alex Writer", "WriterPass#2026!", role="proposal_writer")
+        db.create_workspace_user("apex-gov", "rev@apexgov.com", "Sam Reviewer", "ReviewPass#2026!", role="reviewer")
+        # 4th seat must be blocked automatically by Trial 3-seat cap
+        with self.assertRaises(ValueError):
+            db.create_workspace_user("apex-gov", "fourth@apexgov.com", "Extra Seat", "FourthPass#2026!", role="proposal_writer")
+
+        # Last-admin demotion protection & cross-workspace user IDOR protection
+        with self.assertRaises(ValueError):
+            db.update_workspace_user_role_or_status(int(admin_u["id"]), workspace_id="apex-gov", role="reviewer")
+        with self.assertRaises(PermissionError):
+            db.update_workspace_user_role_or_status(int(u2["id"]), workspace_id="default", is_active=False)
+
+        # 2. Stripe Webhook HMAC verification + replay check + automatic seat expansion to 5 seats
+        wh_secret = "whsec_test_signing_secret_999"
+        event_payload = {
+            "id": "evt_test_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "customer": "cus_apex123",
+                    "subscription": "sub_apex456",
+                    "client_reference_id": "apex-gov",
+                    "metadata": {"workspace_id": "apex-gov", "plan_tier": "growth"},
+                }
+            },
+        }
+        raw_evt = json.dumps(event_payload).encode("utf-8")
+        ts_now = int(time.time())
+        good_sig = hmac.new(wh_secret.encode("utf-8"), f"{ts_now}.".encode("utf-8") + raw_evt, hashlib.sha256).hexdigest()
+        self.assertTrue(billing.verify_stripe_webhook_signature(raw_evt, f"t={ts_now},v1={good_sig}", wh_secret))
+        self.assertFalse(billing.verify_stripe_webhook_signature(raw_evt, f"t={ts_now},v1=forged", wh_secret))
+        old_ts = ts_now - 600
+        old_sig = hmac.new(wh_secret.encode("utf-8"), f"{old_ts}.".encode("utf-8") + raw_evt, hashlib.sha256).hexdigest()
+        self.assertFalse(billing.verify_stripe_webhook_signature(raw_evt, f"t={old_ts},v1={old_sig}", wh_secret))
+
+        ok_ev, _ = billing.process_stripe_event(event_payload)
+        self.assertTrue(ok_ev)
+        sub_after = db.get_workspace_subscription("apex-gov")
+        self.assertEqual(sub_after["plan_tier"], "growth")
+        self.assertEqual(sub_after["status"], "active")
+        self.assertEqual(int(sub_after["seat_limit"]), 5)
+
+        # Now 4th seat succeeds automatically under Growth plan!
+        u4 = db.create_workspace_user("apex-gov", "fourth@apexgov.com", "Extra Seat", "FourthPass#2026!", role="capture_manager")
+        self.assertEqual(u4["role"], "capture_manager")
+
+        # Cancel webhook blocks adding further seats
+        billing.process_stripe_event(
+            {"type": "customer.subscription.deleted", "data": {"object": {"id": "sub_apex456", "customer": "cus_apex123"}}}
+        )
+        with self.assertRaises(ValueError):
+            db.create_workspace_user("apex-gov", "fifth@apexgov.com", "Blocked Seat", "FifthPass#2026!", role="reviewer")
+
+        # 3. PostgreSQL scaling schema & adapter check
+        pg_sql = (GHB_ROOT / "migrations" / "postgres_schema.sql").read_text(encoding="utf-8")
+        for tbl in ("company_profile", "opportunities", "audit_logs", "workspace_users", "workspace_subscriptions"):
+            self.assertIn(f"CREATE TABLE IF NOT EXISTS {tbl}", pg_sql)
+        self.assertEqual(pg_adapter.get_storage_backend_info()["backend"], "sqlite_wal")
+        os.environ["GHB_DATABASE_URL"] = "postgresql://user:pass@host:5432/ghb"
+        self.assertEqual(pg_adapter.get_storage_backend_info()["backend"], "postgresql")
+        os.environ.pop("GHB_DATABASE_URL", None)
+
+        # 4. GovCon Trust Brief, Retention Policy & Right-to-Delete Workspace Purge (isolated!)
+        trust_md = compliance_legal.build_trust_and_dpa_markdown("apex-gov", "Apex GovCon LLC", 180).decode("utf-8")
+        self.assertIn("Zero-Training AI", trust_md)
+        self.assertIn("Data Ownership", trust_md)
+        db.update_workspace_retention_and_terms("apex-gov", data_retention_days=180)
+        self.assertEqual(int(db.get_workspace_subscription("apex-gov")["data_retention_days"]), 180)
+
+        default_before = len(db.load_opportunities_df("default"))
+        purged = db.purge_workspace_data("apex-gov")
+        self.assertGreater(purged["opportunities_purged"], 0)
+        self.assertTrue(db.load_opportunities_df("apex-gov").empty)
+        self.assertEqual(len(db.load_opportunities_df("default")), default_before)
+        ok_chain, _, _ = db.verify_audit_chain("apex-gov")
+        self.assertTrue(ok_chain)
+        self.assertIn("workspace_data_purged", set(db.load_audit_logs_df("apex-gov")["action"].tolist()))
+
+    # -----------------------------------------------------------------------
+    # 12. All 6 App Routes + Dark/Light Mode + Ask Visk Help AppTest Smoke Check
     # -----------------------------------------------------------------------
     def test_apptest_all_routes_render_cleanly(self) -> None:
         from streamlit.testing.v1 import AppTest

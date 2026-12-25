@@ -63,9 +63,56 @@ def parse_workspace_keys() -> dict[str, str]:
     return keys
 
 
+def is_self_serve_signup_enabled() -> bool:
+    """Allow self-serve workspace creation unless explicitly disabled via GHB_ALLOW_SELF_SERVE_SIGNUP=false."""
+    raw = os.environ.get("GHB_ALLOW_SELF_SERVE_SIGNUP", "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return True
+
+
 def is_auth_gate_enabled() -> bool:
-    """Return True whenever GHB_WORKSPACE_KEYS or GHB_ACCESS_KEY is configured."""
-    return bool(parse_workspace_keys())
+    """Return True whenever workspace keys are configured OR any per-user account exists in SQLite."""
+    if bool(parse_workspace_keys()):
+        return True
+    try:
+        with db.db_conn() as conn:
+            row = conn.execute("SELECT 1 FROM workspace_users WHERE is_active = 1 LIMIT 1").fetchone()
+            return row is not None
+    except Exception:
+        return False
+
+
+def current_user_role() -> str:
+    """Return active RBAC role ('admin', 'capture_manager', 'proposal_writer', 'reviewer')."""
+    role = str(st.session_state.get("auth_user_role") or "").strip().lower()
+    if role in db.VALID_USER_ROLES:
+        return role
+    # Default role for legacy workspace-key sessions or local dev mode
+    return "admin"
+
+
+def current_user_email() -> str:
+    return str(st.session_state.get("auth_user_email") or "").strip().lower()
+
+
+def can_write_data() -> bool:
+    return current_user_role() in {"admin", "capture_manager", "proposal_writer"}
+
+
+def can_approve_final() -> bool:
+    """Only Admin and Capture Manager may mark a proposal Final Ready (removing DRAFT watermark)."""
+    return current_user_role() in {"admin", "capture_manager"}
+
+
+def can_delete_records() -> bool:
+    """Only Admin and Capture Manager may permanently delete opportunities, partners, or CPARS."""
+    return current_user_role() in {"admin", "capture_manager"}
+
+
+def can_manage_team() -> bool:
+    """Only workspace Admin may manage team seats, billing, retention, or data purge."""
+    return current_user_role() == "admin"
 
 
 def is_auth_misconfigured_for_prod() -> bool:
@@ -103,7 +150,9 @@ def verify_and_authorize_workspace(workspace_id: str, provided_key: str) -> bool
         st.session_state.authorized_workspaces = unlocked
         st.session_state.workspace_id = ws
         st.session_state.demo_read_only = False
-        db.log_audit_event(ws, "workspace_unlocked", "auth", ws, metadata={"method": "workspace_key"})
+        st.session_state.auth_user_email = ""
+        st.session_state.auth_user_role = "admin"
+        db.log_audit_event(ws, "workspace_unlocked", "auth", ws, metadata={"method": "workspace_key"}, actor=f"key:{ws} (admin)")
         return True
 
     with _AUTH_LOCK:
@@ -138,9 +187,68 @@ def is_workspace_authorized(workspace_id: str) -> bool:
     return ws in get_authorized_workspaces()
 
 
+def verify_and_authorize_email(email: str, password: str) -> tuple[bool, str]:
+    """Authenticate an individual named user with PBKDF2 hash verification and brute-force throttling."""
+    clean_email = email.strip().lower()
+    throttle_key = f"email:{clean_email or 'unknown'}"
+    now = time.monotonic()
+
+    with _AUTH_LOCK:
+        fail_count, locked_until = _FAILED_ATTEMPTS.get(throttle_key, (0, 0.0))
+        if locked_until > now:
+            wait_s = int(locked_until - now) + 1
+            return False, f"Too many failed login attempts for this email. Try again in {wait_s}s."
+
+    user = db.authenticate_user_by_email(clean_email, password)
+    if user:
+        with _AUTH_LOCK:
+            _FAILED_ATTEMPTS.pop(throttle_key, None)
+        ws = user["workspace_id"]
+        unlocked = get_authorized_workspaces()
+        unlocked.add(ws)
+        st.session_state.authorized_workspaces = unlocked
+        st.session_state.workspace_id = ws
+        st.session_state.demo_read_only = False
+        st.session_state.auth_user_email = user["email"]
+        st.session_state.auth_user_role = user["role"]
+        db.log_audit_event(
+            ws,
+            "user_signed_in",
+            "auth",
+            str(user["id"]),
+            metadata={"email": user["email"], "role": user["role"]},
+            actor=f"{user['email']} ({user['role']})",
+        )
+        return True, ""
+
+    with _AUTH_LOCK:
+        fail_count, _ = _FAILED_ATTEMPTS.get(throttle_key, (0, 0.0))
+        fail_count += 1
+        if fail_count >= MAX_FAILED_BEFORE_LOCKOUT:
+            backoff = min(MAX_LOCKOUT_SECONDS, BASE_LOCKOUT_SECONDS * (2 ** (fail_count - MAX_FAILED_BEFORE_LOCKOUT)))
+            _FAILED_ATTEMPTS[throttle_key] = (fail_count, now + backoff)
+        else:
+            _FAILED_ATTEMPTS[throttle_key] = (fail_count, 0.0)
+    return False, "Invalid email or password (or account deactivated)."
+
+
+def authorize_new_signup_session(user: dict[str, str | int]) -> None:
+    """Sign in a newly self-registered workspace Admin immediately after signup."""
+    ws = str(user["workspace_id"])
+    unlocked = get_authorized_workspaces()
+    unlocked.add(ws)
+    st.session_state.authorized_workspaces = unlocked
+    st.session_state.workspace_id = ws
+    st.session_state.demo_read_only = False
+    st.session_state.auth_user_email = str(user["email"])
+    st.session_state.auth_user_role = str(user["role"])
+
+
 def lock_all_workspaces() -> None:
-    """Clear all unlocked tenant authorizations in the current session."""
+    """Clear all unlocked tenant authorizations and user identity in the current session."""
     ws = str(st.session_state.get("workspace_id") or "default").strip()
+    db.log_audit_event(ws, "session_locked", "auth", ws)
     st.session_state.authorized_workspaces = set()
     st.session_state.demo_read_only = False
-    db.log_audit_event(ws, "session_locked", "auth", ws)
+    st.session_state.pop("auth_user_email", None)
+    st.session_state.pop("auth_user_role", None)

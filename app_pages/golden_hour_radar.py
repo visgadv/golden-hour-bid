@@ -6,7 +6,7 @@ from datetime import date, timedelta
 
 import streamlit as st
 
-from core import alerts, db, govcon_apis
+from core import alerts, auth, db, govcon_apis
 from core.ics_export import build_opportunity_ics
 from core.scoring import compute_golden_hour_urgency
 from core.ui_helpers import (
@@ -190,7 +190,7 @@ def opportunity_drawer(opp_id: int) -> None:
                     st.toast("Opportunity & capture plan updated.")
                     st.rerun()
 
-    if not is_read_only_demo():
+    if not is_read_only_demo() and auth.can_delete_records():
         with st.expander("Danger zone — delete opportunity", expanded=False):
             confirm_del = st.checkbox(
                 f"Confirm permanent deletion of `{opp['notice_id']}` (and its linked scorecards, compliance matrix, and drafts)",

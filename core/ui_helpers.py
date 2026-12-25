@@ -7,7 +7,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from core import db
+from core import auth, db
 
 
 def active_workspace_id() -> str:
@@ -20,12 +20,23 @@ def is_read_only_demo() -> bool:
     return bool(st.session_state.get("demo_read_only", False)) and active_workspace_id() == "demo"
 
 
+def is_read_only_session() -> bool:
+    """Return True if either in Read-Only Demo Mode OR signed in as an RBAC 'reviewer'."""
+    return is_read_only_demo() or (not auth.can_write_data())
+
+
 def guard_writable(action_name: str = "This action") -> bool:
-    """Show a non-destructive notice and return False if in read-only demo mode."""
+    """Show a non-destructive notice and return False if read-only demo or Reviewer RBAC role."""
     if is_read_only_demo():
         st.warning(
             f"{action_name} is disabled in Read-Only Demo Mode. Switch off Read-Only in Company Profile or switch to a live workspace to save changes.",
             title="Read-only demo sandbox",
+        )
+        return False
+    if not auth.can_write_data():
+        st.warning(
+            f"{action_name} is restricted for the `{auth.current_user_role()}` role. Contact your workspace Admin for edit access.",
+            title="Read-only Reviewer role",
         )
         return False
     return True

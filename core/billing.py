@@ -1,0 +1,281 @@
+"""Stripe subscription billing, plan enforcement, checkout/portal REST helpers, and webhook verification."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+import requests
+
+from core import db
+
+STRIPE_API_BASE = "https://api.stripe.com/v1"
+
+PLAN_CATALOG: dict[str, dict[str, Any]] = {
+    "trial": {
+        "name": "14-Day Capture Trial",
+        "price_monthly_usd": 0,
+        "seat_limit": 3,
+        "ai_enabled": True,
+        "description": "Full GovCon capture suite evaluation for up to 3 seats.",
+    },
+    "growth": {
+        "name": "Capture Growth",
+        "price_monthly_usd": 1495,
+        "seat_limit": 5,
+        "ai_enabled": True,
+        "description": "Up to 5 seats · Live SAM/USASpending, .docx/PDF/NDA/TA, Shipley Red-Team AI, Slack/SMTP Alerts.",
+    },
+    "enterprise": {
+        "name": "Enterprise Command",
+        "price_monthly_usd": 2995,
+        "seat_limit": 25,
+        "ai_enabled": True,
+        "description": "Up to 25 seats · Multi-team RBAC, priority SLA, custom retention, dedicated PostgreSQL ready.",
+    },
+}
+
+
+def get_stripe_config() -> dict[str, str]:
+    """Read Stripe configuration from environment variables without raising."""
+    return {
+        "secret_key": os.environ.get("STRIPE_SECRET_KEY", "").strip(),
+        "webhook_secret": os.environ.get("STRIPE_WEBHOOK_SECRET", "").strip(),
+        "price_growth": os.environ.get("STRIPE_PRICE_GROWTH", "").strip(),
+        "price_enterprise": os.environ.get("STRIPE_PRICE_ENTERPRISE", "").strip(),
+        "public_app_url": os.environ.get("GHB_PUBLIC_URL", "").strip().rstrip("/"),
+    }
+
+
+def is_stripe_configured() -> bool:
+    cfg = get_stripe_config()
+    return bool(cfg["secret_key"])
+
+
+def create_checkout_session(
+    workspace_id: str,
+    plan_tier: str,
+    customer_email: str,
+    *,
+    success_url: str | None = None,
+    cancel_url: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Create a Stripe Subscription Checkout Session via Stripe REST API (zero extra SDK deps)."""
+    tier = plan_tier.strip().lower()
+    if tier not in {"growth", "enterprise"}:
+        return None, f"Unsupported paid plan tier '{plan_tier}'."
+
+    cfg = get_stripe_config()
+    if not cfg["secret_key"]:
+        return None, "Set STRIPE_SECRET_KEY in Railway Variables to enable live Stripe Checkout."
+    price_id = cfg["price_growth"] if tier == "growth" else cfg["price_enterprise"]
+    if not price_id:
+        env_name = "STRIPE_PRICE_GROWTH" if tier == "growth" else "STRIPE_PRICE_ENTERPRISE"
+        return None, f"Set {env_name} in Railway Variables to link the Stripe recurring Price ID."
+
+    base_url = (cfg["public_app_url"] or "http://localhost:8501").rstrip("/")
+    ok_url = success_url or f"{base_url}/profile?billing=success&plan={tier}"
+    no_url = cancel_url or f"{base_url}/profile?billing=canceled"
+
+    form_data = {
+        "mode": "subscription",
+        "success_url": ok_url,
+        "cancel_url": no_url,
+        "client_reference_id": workspace_id,
+        "line_items[0][price]": price_id,
+        "line_items[0][quantity]": "1",
+        "metadata[workspace_id]": workspace_id,
+        "metadata[plan_tier]": tier,
+        "subscription_data[metadata][workspace_id]": workspace_id,
+        "subscription_data[metadata][plan_tier]": tier,
+    }
+    if customer_email.strip():
+        form_data["customer_email"] = customer_email.strip()
+
+    try:
+        resp = requests.post(
+            f"{STRIPE_API_BASE}/checkout/sessions",
+            auth=(cfg["secret_key"], ""),
+            data=form_data,
+            timeout=20,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        return None, f"Unable to create Stripe Checkout session ({type(exc).__name__})."
+
+    checkout_url = str(data.get("url") or "").strip()
+    if not checkout_url:
+        return None, "Stripe did not return a Checkout URL."
+
+    db.log_audit_event(
+        workspace_id,
+        "billing_checkout_created",
+        "subscription",
+        workspace_id,
+        metadata={"plan_tier": tier, "session_id": str(data.get("id") or "")},
+    )
+    return checkout_url, None
+
+
+def create_billing_portal_session(
+    workspace_id: str,
+    stripe_customer_id: str,
+    *,
+    return_url: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Create a self-serve Stripe Customer Billing Portal link for invoices, cards, and plan changes."""
+    cfg = get_stripe_config()
+    if not cfg["secret_key"]:
+        return None, "Set STRIPE_SECRET_KEY in Railway Variables to enable the Stripe Billing Portal."
+    if not stripe_customer_id.strip():
+        return None, "No Stripe customer is linked to this workspace yet. Complete Checkout first."
+
+    base_url = (cfg["public_app_url"] or "http://localhost:8501").rstrip("/")
+    ret_url = return_url or f"{base_url}/profile"
+
+    try:
+        resp = requests.post(
+            f"{STRIPE_API_BASE}/billing_portal/sessions",
+            auth=(cfg["secret_key"], ""),
+            data={"customer": stripe_customer_id.strip(), "return_url": ret_url},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        return None, f"Unable to open Stripe Billing Portal ({type(exc).__name__})."
+
+    url = str(data.get("url") or "").strip()
+    if not url:
+        return None, "Stripe did not return a Billing Portal URL."
+    return url, None
+
+
+def verify_stripe_webhook_signature(
+    raw_payload: bytes,
+    sig_header: str,
+    webhook_secret: str,
+    *,
+    tolerance_seconds: int = 300,
+) -> bool:
+    """Verify Stripe-Signature (t=...,v1=...) HMAC-SHA256 with replay-window protection."""
+    if not webhook_secret or not sig_header:
+        return False
+    parts: dict[str, list[str]] = {}
+    for item in sig_header.split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            parts.setdefault(k.strip(), []).append(v.strip())
+    ts_list = parts.get("t") or []
+    v1_list = parts.get("v1") or []
+    if not ts_list or not v1_list:
+        return False
+    try:
+        ts_int = int(ts_list[0])
+    except ValueError:
+        return False
+    if abs(int(time.time()) - ts_int) > tolerance_seconds:
+        return False
+
+    signed_payload = f"{ts_int}.".encode("utf-8") + raw_payload
+    expected = hmac.new(webhook_secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    return any(hmac.compare_digest(expected, cand) for cand in v1_list)
+
+
+def _plan_from_price_id(price_id: str) -> str | None:
+    cfg = get_stripe_config()
+    if price_id and price_id == cfg["price_enterprise"]:
+        return "enterprise"
+    if price_id and price_id == cfg["price_growth"]:
+        return "growth"
+    return None
+
+
+def process_stripe_event(event: dict[str, Any]) -> tuple[bool, str]:
+    """Process verified Stripe webhook events idempotently into workspace_subscriptions."""
+    etype = str(event.get("type") or "")
+    obj = (event.get("data") or {}).get("object") or {}
+    meta = obj.get("metadata") or {}
+    ws_id = str(meta.get("workspace_id") or obj.get("client_reference_id") or "").strip()
+    stripe_cust = str(obj.get("customer") or "").strip()
+
+    if not ws_id and stripe_cust:
+        existing = db.get_subscription_by_stripe_customer(stripe_cust)
+        if existing:
+            ws_id = str(existing["workspace_id"])
+
+    if not ws_id:
+        return False, f"Ignored event '{etype}': no workspace_id metadata or matching Stripe customer."
+
+    if etype == "checkout.session.completed":
+        tier = str(meta.get("plan_tier") or "growth").strip().lower()
+        plan = PLAN_CATALOG.get(tier, PLAN_CATALOG["growth"])
+        db.upsert_workspace_subscription(
+            ws_id,
+            plan_tier=tier if tier in PLAN_CATALOG else "growth",
+            status="active",
+            seat_limit=int(plan["seat_limit"]),
+            stripe_customer_id=stripe_cust,
+            stripe_subscription_id=str(obj.get("subscription") or ""),
+            actor="stripe_webhook",
+        )
+        return True, f"Activated '{tier}' subscription for workspace '{ws_id}'."
+
+    if etype in {"customer.subscription.updated", "customer.subscription.created"}:
+        stripe_status = str(obj.get("status") or "active").lower()
+        tier = str(meta.get("plan_tier") or "").strip().lower()
+        if not tier:
+            items = ((obj.get("items") or {}).get("data") or [])
+            price_id = str(((items[0].get("price") or {}).get("id") or "")) if items else ""
+            tier = _plan_from_price_id(price_id) or "growth"
+        plan = PLAN_CATALOG.get(tier, PLAN_CATALOG["growth"])
+        period_end_ts = obj.get("current_period_end")
+        period_end_iso = (
+            datetime.fromtimestamp(int(period_end_ts), tz=timezone.utc).date().isoformat()
+            if period_end_ts
+            else ""
+        )
+        db.upsert_workspace_subscription(
+            ws_id,
+            plan_tier=tier if tier in PLAN_CATALOG else "growth",
+            status=stripe_status,
+            seat_limit=int(plan["seat_limit"]),
+            stripe_customer_id=stripe_cust,
+            stripe_subscription_id=str(obj.get("id") or ""),
+            current_period_end=period_end_iso,
+            actor="stripe_webhook",
+        )
+        return True, f"Synced subscription ({tier}/{stripe_status}) for workspace '{ws_id}'."
+
+    if etype == "customer.subscription.deleted":
+        db.upsert_workspace_subscription(
+            ws_id,
+            plan_tier="trial",
+            status="canceled",
+            seat_limit=1,
+            stripe_customer_id=stripe_cust,
+            stripe_subscription_id=str(obj.get("id") or ""),
+            actor="stripe_webhook",
+        )
+        return True, f"Marked subscription canceled for workspace '{ws_id}'."
+
+    if etype == "invoice.payment_failed":
+        sub = db.get_workspace_subscription(ws_id)
+        db.upsert_workspace_subscription(
+            ws_id,
+            plan_tier=str(sub["plan_tier"]),
+            status="past_due",
+            seat_limit=int(sub["seat_limit"]),
+            stripe_customer_id=stripe_cust or str(sub.get("stripe_customer_id") or ""),
+            stripe_subscription_id=str(sub.get("stripe_subscription_id") or ""),
+            actor="stripe_webhook",
+        )
+        return True, f"Marked subscription past_due for workspace '{ws_id}'."
+
+    return True, f"Event '{etype}' acknowledged (no subscription state change)."

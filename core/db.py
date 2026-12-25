@@ -289,10 +289,38 @@ def init_db(default_workspace: str = "default") -> None:
             created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS workspace_users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace_id TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'proposal_writer',
+            password_hash TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            accepted_terms_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS workspace_subscriptions (
+            workspace_id TEXT PRIMARY KEY,
+            plan_tier TEXT NOT NULL DEFAULT 'trial',
+            status TEXT NOT NULL DEFAULT 'trialing',
+            seat_limit INTEGER NOT NULL DEFAULT 3,
+            stripe_customer_id TEXT NOT NULL DEFAULT '',
+            stripe_subscription_id TEXT NOT NULL DEFAULT '',
+            current_period_end TEXT NOT NULL DEFAULT '',
+            data_retention_days INTEGER NOT NULL DEFAULT 365,
+            terms_version TEXT NOT NULL DEFAULT '2026.01',
+            terms_accepted_by TEXT NOT NULL DEFAULT '',
+            terms_accepted_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_opps_ws ON opportunities(workspace_id);
         CREATE INDEX IF NOT EXISTS idx_partners_ws ON teaming_partners(workspace_id);
         CREATE INDEX IF NOT EXISTS idx_pp_ws ON past_performance(workspace_id);
         CREATE INDEX IF NOT EXISTS idx_audit_ws ON audit_logs(workspace_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_users_ws ON workspace_users(workspace_id, is_active);
         """
         )
 
@@ -1033,6 +1061,22 @@ def _compute_audit_event_hash(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _resolve_default_actor() -> str:
+    """Resolve the active authenticated user label from Streamlit session state if available."""
+    try:
+        import streamlit as st
+
+        email = str(st.session_state.get("auth_user_email") or "").strip()
+        role = str(st.session_state.get("auth_user_role") or "").strip()
+        if email:
+            return f"{email} ({role})" if role else email
+        if role:
+            return f"workspace_key ({role})"
+    except Exception:
+        pass
+    return "workspace_user"
+
+
 def log_audit_event(
     workspace_id: str,
     action: str,
@@ -1042,11 +1086,12 @@ def log_audit_event(
     artifact_bytes: bytes | None = None,
     artifact_sha256: str = "",
     metadata: dict[str, Any] | None = None,
-    actor: str = "workspace_user",
+    actor: str | None = None,
     _conn: sqlite3.Connection | None = None,
 ) -> dict[str, str]:
     """Append a deterministic, per-workspace hash-chained audit record to audit_logs."""
     ws = (workspace_id or "default").strip() or "default"
+    resolved_actor = (actor or "").strip() or _resolve_default_actor()
     digest = artifact_sha256 or (hashlib.sha256(artifact_bytes).hexdigest() if artifact_bytes is not None else "")
     meta_json = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"), default=str)
     created_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -1060,7 +1105,7 @@ def log_audit_event(
         event_hash = _compute_audit_event_hash(
             prev_hash=prev_hash,
             workspace_id=ws,
-            actor=actor,
+            actor=resolved_actor,
             action=action,
             entity_type=entity_type,
             entity_id=str(entity_id),
@@ -1075,7 +1120,7 @@ def log_audit_event(
                 artifact_sha256, metadata_json, prev_hash, event_hash, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (ws, actor, action, entity_type, str(entity_id), digest, meta_json, prev_hash, event_hash, created_at),
+            (ws, resolved_actor, action, entity_type, str(entity_id), digest, meta_json, prev_hash, event_hash, created_at),
         )
         row_id = int(cur.lastrowid)
         return {
@@ -2515,3 +2560,426 @@ def restore_workspace_backup_json(raw_bytes: bytes, *, workspace_id: str) -> dic
             _conn=conn,
         )
         return counts
+
+
+# --- SaaS Layer: Subscriptions, Per-User Accounts (RBAC), Self-Serve Signup & Data Purge ---
+
+VALID_USER_ROLES = ("admin", "capture_manager", "proposal_writer", "reviewer")
+
+
+def hash_password(plain_password: str) -> str:
+    """Hash password using PBKDF2-HMAC-SHA256 with random 16-byte salt (260,000 iterations)."""
+    import secrets
+
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt, 260_000)
+    return f"pbkdf2_sha256$260000${salt.hex()}${dk.hex()}"
+
+
+def verify_password(plain_password: str, stored_hash: str) -> bool:
+    """Constant-time PBKDF2-HMAC-SHA256 password verification."""
+    import hmac
+
+    try:
+        scheme, iters_str, salt_hex, dk_hex = stored_hash.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        iters = int(iters_str)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(dk_hex)
+    except (ValueError, AttributeError):
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt, iters)
+    return hmac.compare_digest(actual, expected)
+
+
+def get_workspace_subscription(workspace_id: str) -> dict[str, Any]:
+    """Return subscription, seat limit, and retention metadata for workspace_id (auto-provisions trial row)."""
+    ws = (workspace_id or "default").strip() or "default"
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    trial_end = (date.today() + timedelta(days=14)).isoformat()
+    with db_conn(commit=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM workspace_subscriptions WHERE workspace_id = ?", (ws,)
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                """
+                INSERT INTO workspace_subscriptions (
+                    workspace_id, plan_tier, status, seat_limit, current_period_end, updated_at
+                ) VALUES (?, 'trial', 'trialing', 3, ?, ?)
+                """,
+                (ws, trial_end, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM workspace_subscriptions WHERE workspace_id = ?", (ws,)
+            ).fetchone()
+        return dict(row)
+
+
+def get_subscription_by_stripe_customer(stripe_customer_id: str) -> dict[str, Any] | None:
+    if not stripe_customer_id.strip():
+        return None
+    with db_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM workspace_subscriptions WHERE stripe_customer_id = ?",
+            (stripe_customer_id.strip(),),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def upsert_workspace_subscription(
+    workspace_id: str,
+    *,
+    plan_tier: str,
+    status: str,
+    seat_limit: int,
+    stripe_customer_id: str = "",
+    stripe_subscription_id: str = "",
+    current_period_end: str = "",
+    actor: str | None = None,
+) -> None:
+    ws = (workspace_id or "default").strip() or "default"
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    with db_conn(commit=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO workspace_subscriptions (
+                workspace_id, plan_tier, status, seat_limit,
+                stripe_customer_id, stripe_subscription_id, current_period_end, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(workspace_id) DO UPDATE SET
+                plan_tier = excluded.plan_tier,
+                status = excluded.status,
+                seat_limit = excluded.seat_limit,
+                stripe_customer_id = CASE WHEN excluded.stripe_customer_id != '' THEN excluded.stripe_customer_id ELSE workspace_subscriptions.stripe_customer_id END,
+                stripe_subscription_id = CASE WHEN excluded.stripe_subscription_id != '' THEN excluded.stripe_subscription_id ELSE workspace_subscriptions.stripe_subscription_id END,
+                current_period_end = CASE WHEN excluded.current_period_end != '' THEN excluded.current_period_end ELSE workspace_subscriptions.current_period_end END,
+                updated_at = excluded.updated_at
+            """,
+            (ws, plan_tier, status, int(seat_limit), stripe_customer_id, stripe_subscription_id, current_period_end, now),
+        )
+        log_audit_event(
+            ws,
+            "subscription_updated",
+            "subscription",
+            ws,
+            metadata={"plan_tier": plan_tier, "status": status, "seat_limit": int(seat_limit)},
+            actor=actor,
+            _conn=conn,
+        )
+
+
+def update_workspace_retention_and_terms(
+    workspace_id: str,
+    *,
+    data_retention_days: int | None = None,
+    terms_version: str | None = None,
+    accepted_by: str | None = None,
+) -> None:
+    ws = (workspace_id or "default").strip() or "default"
+    get_workspace_subscription(ws)
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    with db_conn(commit=True) as conn:
+        if data_retention_days is not None:
+            conn.execute(
+                "UPDATE workspace_subscriptions SET data_retention_days = ?, updated_at = ? WHERE workspace_id = ?",
+                (int(data_retention_days), now, ws),
+            )
+            log_audit_event(
+                ws,
+                "retention_policy_updated",
+                "compliance",
+                ws,
+                metadata={"data_retention_days": int(data_retention_days)},
+                _conn=conn,
+            )
+        if terms_version is not None and accepted_by is not None:
+            conn.execute(
+                """
+                UPDATE workspace_subscriptions
+                SET terms_version = ?, terms_accepted_by = ?, terms_accepted_at = ?, updated_at = ?
+                WHERE workspace_id = ?
+                """,
+                (terms_version, accepted_by, now, now, ws),
+            )
+            log_audit_event(
+                ws,
+                "terms_accepted",
+                "compliance",
+                ws,
+                metadata={"terms_version": terms_version, "accepted_by": accepted_by},
+                actor=accepted_by,
+                _conn=conn,
+            )
+
+
+def list_workspace_users(workspace_id: str) -> list[dict[str, Any]]:
+    with db_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, workspace_id, email, full_name, role, is_active, accepted_terms_at, created_at
+            FROM workspace_users
+            WHERE workspace_id = ?
+            ORDER BY is_active DESC, id ASC
+            """,
+            (workspace_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def count_active_workspace_seats(workspace_id: str) -> int:
+    with db_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM workspace_users WHERE workspace_id = ? AND is_active = 1",
+            (workspace_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+
+def create_workspace_user(
+    workspace_id: str,
+    email: str,
+    full_name: str,
+    password: str,
+    role: str = "proposal_writer",
+    *,
+    accepted_terms: bool = False,
+    enforce_seat_limit: bool = True,
+) -> dict[str, Any]:
+    """Create a per-user workspace login with salted PBKDF2 hash and automatic seat-limit enforcement."""
+    ws = (workspace_id or "default").strip()
+    clean_email = email.strip().lower()
+    clean_name = full_name.strip()
+    clean_role = role.strip().lower()
+
+    if not ws:
+        raise ValueError("Workspace ID is required.")
+    if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
+        raise ValueError("Enter a valid work email address.")
+    if not clean_name:
+        raise ValueError("Full name is required.")
+    if len(password) < 10:
+        raise ValueError("Password must be at least 10 characters.")
+    if clean_role not in VALID_USER_ROLES:
+        raise ValueError(f"Invalid role '{role}'. Must be one of {VALID_USER_ROLES}.")
+
+    sub = get_workspace_subscription(ws)
+    if enforce_seat_limit:
+        if str(sub["status"]).lower() == "canceled":
+            raise ValueError("Subscription is canceled. Reactivate billing before adding seats.")
+        active_seats = count_active_workspace_seats(ws)
+        if active_seats >= int(sub["seat_limit"]):
+            raise ValueError(
+                f"Seat limit reached ({active_seats}/{sub['seat_limit']} active seats on '{sub['plan_tier']}' plan). "
+                "Upgrade your subscription in Company Profile to add more team members."
+            )
+
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    pw_hash = hash_password(password)
+    terms_ts = now if accepted_terms else ""
+
+    with db_conn(commit=True) as conn:
+        ensure_workspace_profile(conn, ws)
+        exists = conn.execute("SELECT 1 FROM workspace_users WHERE email = ?", (clean_email,)).fetchone()
+        if exists:
+            raise ValueError(f"An account with email '{clean_email}' already exists.")
+        cur = conn.execute(
+            """
+            INSERT INTO workspace_users (workspace_id, email, full_name, role, password_hash, is_active, accepted_terms_at, created_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (ws, clean_email, clean_name, clean_role, pw_hash, terms_ts, now),
+        )
+        uid = int(cur.lastrowid)
+        log_audit_event(
+            ws,
+            "workspace_user_created",
+            "workspace_user",
+            str(uid),
+            metadata={"email": clean_email, "role": clean_role},
+            _conn=conn,
+        )
+        return {
+            "id": uid,
+            "workspace_id": ws,
+            "email": clean_email,
+            "full_name": clean_name,
+            "role": clean_role,
+            "is_active": 1,
+        }
+
+
+def authenticate_user_by_email(email: str, password: str) -> dict[str, Any] | None:
+    """Verify email + password against workspace_users; returns safe user dict or None."""
+    clean_email = email.strip().lower()
+    if not clean_email or not password:
+        return None
+    with db_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM workspace_users WHERE email = ? AND is_active = 1",
+            (clean_email,),
+        ).fetchone()
+    if not row:
+        return None
+    if not verify_password(password, str(row["password_hash"])):
+        return None
+    return {
+        "id": int(row["id"]),
+        "workspace_id": str(row["workspace_id"]),
+        "email": str(row["email"]),
+        "full_name": str(row["full_name"]),
+        "role": str(row["role"]),
+    }
+
+
+def update_workspace_user_role_or_status(
+    user_id: int,
+    *,
+    workspace_id: str,
+    role: str | None = None,
+    is_active: bool | None = None,
+    new_password: str | None = None,
+) -> None:
+    """Strictly workspace-scoped user admin mutation (prevents cross-tenant access and last-admin lockout)."""
+    with db_conn(commit=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM workspace_users WHERE id = ? AND workspace_id = ?",
+            (int(user_id), workspace_id),
+        ).fetchone()
+        if row is None:
+            raise PermissionError(f"User {user_id} does not belong to workspace '{workspace_id}'.")
+
+        target_role = role.strip().lower() if role is not None else str(row["role"])
+        if target_role not in VALID_USER_ROLES:
+            raise ValueError(f"Invalid role '{target_role}'.")
+        target_active = int(bool(is_active)) if is_active is not None else int(row["is_active"])
+
+        # Protect against deactivating/demoting the last active workspace admin
+        if str(row["role"]) == "admin" and int(row["is_active"]) == 1 and (target_role != "admin" or target_active == 0):
+            other_admins = conn.execute(
+                "SELECT COUNT(*) FROM workspace_users WHERE workspace_id = ? AND role = 'admin' AND is_active = 1 AND id != ?",
+                (workspace_id, int(user_id)),
+            ).fetchone()[0]
+            if int(other_admins) == 0:
+                raise ValueError("Cannot demote or deactivate the last active workspace Admin.")
+
+        if target_active == 1 and int(row["is_active"]) == 0:
+            sub = conn.execute(
+                "SELECT seat_limit, plan_tier FROM workspace_subscriptions WHERE workspace_id = ?", (workspace_id,)
+            ).fetchone()
+            limit = int(sub["seat_limit"]) if sub else 3
+            active_now = conn.execute(
+                "SELECT COUNT(*) FROM workspace_users WHERE workspace_id = ? AND is_active = 1", (workspace_id,)
+            ).fetchone()[0]
+            if int(active_now) >= limit:
+                raise ValueError(f"Cannot reactivate user: seat limit reached ({active_now}/{limit}).")
+
+        if new_password is not None:
+            if len(new_password) < 10:
+                raise ValueError("New password must be at least 10 characters.")
+            pw_hash = hash_password(new_password)
+            conn.execute(
+                "UPDATE workspace_users SET role = ?, is_active = ?, password_hash = ? WHERE id = ? AND workspace_id = ?",
+                (target_role, target_active, pw_hash, int(user_id), workspace_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE workspace_users SET role = ?, is_active = ? WHERE id = ? AND workspace_id = ?",
+                (target_role, target_active, int(user_id), workspace_id),
+            )
+        log_audit_event(
+            workspace_id,
+            "workspace_user_updated",
+            "workspace_user",
+            str(user_id),
+            metadata={"email": str(row["email"]), "role": target_role, "is_active": target_active, "pw_reset": new_password is not None},
+            _conn=conn,
+        )
+
+
+def self_serve_signup_workspace(
+    workspace_slug: str,
+    company_name: str,
+    email: str,
+    full_name: str,
+    password: str,
+    *,
+    terms_version: str = "2026.01",
+    seed_starter: bool = True,
+) -> dict[str, Any]:
+    """Self-serve tenant onboarding: creates isolated workspace, Admin user, 14-day Trial subscription, and terms record."""
+    import re
+
+    slug = re.sub(r"[^a-z0-9_-]", "", workspace_slug.strip().lower())
+    if len(slug) < 3 or len(slug) > 32 or slug in {"default", "demo", "admin", "root"}:
+        raise ValueError("Workspace ID must be 3–32 lowercase letters, numbers, hyphens, or underscores (not 'default'/'demo'/'admin').")
+    if not company_name.strip():
+        raise ValueError("Company name is required.")
+
+    with db_conn() as conn:
+        exists_ws = conn.execute("SELECT 1 FROM company_profile WHERE workspace_id = ?", (slug,)).fetchone()
+        if exists_ws:
+            raise ValueError(f"Workspace ID '{slug}' is already taken. Choose another slug.")
+
+    user = create_workspace_user(
+        slug,
+        email,
+        full_name,
+        password,
+        role="admin",
+        accepted_terms=True,
+        enforce_seat_limit=False,
+    )
+    with db_conn(commit=True) as conn:
+        conn.execute(
+            "UPDATE company_profile SET company_name = ? WHERE workspace_id = ?",
+            (company_name.strip(), slug),
+        )
+    update_workspace_retention_and_terms(slug, terms_version=terms_version, accepted_by=user["email"])
+    if seed_starter:
+        seed_workspace_sample_bids(slug, reset_existing=False)
+    log_audit_event(
+        slug,
+        "workspace_self_signup",
+        "workspace",
+        slug,
+        metadata={"company_name": company_name.strip(), "admin_email": user["email"], "terms_version": terms_version},
+        actor=f"{user['email']} (admin)",
+    )
+    return user
+
+
+def purge_workspace_data(workspace_id: str) -> dict[str, int]:
+    """Self-serve Right-to-Delete: permanently purge all domain data & custom avatar files for workspace_id only."""
+    import shutil
+
+    ws = (workspace_id or "").strip()
+    if not ws:
+        raise ValueError("Workspace ID is required.")
+
+    with db_conn(commit=True) as conn:
+        opp_del = conn.execute("DELETE FROM opportunities WHERE workspace_id = ?", (ws,)).rowcount
+        partner_del = conn.execute("DELETE FROM teaming_partners WHERE workspace_id = ?", (ws,)).rowcount
+        pp_del = conn.execute("DELETE FROM past_performance WHERE workspace_id = ?", (ws,)).rowcount
+        conn.execute("UPDATE company_profile SET visk_avatar_path = '' WHERE workspace_id = ?", (ws,))
+        counts = {
+            "opportunities_purged": int(opp_del),
+            "partners_purged": int(partner_del),
+            "past_performance_purged": int(pp_del),
+        }
+        log_audit_event(
+            ws,
+            "workspace_data_purged",
+            "compliance",
+            ws,
+            metadata=counts,
+            _conn=conn,
+        )
+
+    # Remove per-workspace isolated avatar folder if present
+    digest = hashlib.sha256(ws.encode("utf-8")).hexdigest()[:16]
+    ws_asset_dir = resolve_assets_dir().resolve() / f"ws_{digest}"
+    if ws_asset_dir.is_dir():
+        shutil.rmtree(ws_asset_dir, ignore_errors=True)
+    return counts
