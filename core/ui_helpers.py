@@ -31,27 +31,27 @@ def guard_writable(action_name: str = "This action") -> bool:
     return True
 
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=30, max_entries=64)
 def cached_company_profile(workspace_id: str) -> dict[str, Any]:
     return db.get_company_profile(workspace_id)
 
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=30, max_entries=64)
 def cached_opportunities(workspace_id: str) -> pd.DataFrame:
     return db.load_opportunities_df(workspace_id)
 
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=30, max_entries=64)
 def cached_teaming_partners(workspace_id: str) -> pd.DataFrame:
     return db.load_teaming_partners_df(workspace_id)
 
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=30, max_entries=64)
 def cached_past_performance(workspace_id: str) -> pd.DataFrame:
     return db.load_past_performance_df(workspace_id)
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=60, max_entries=64)
 def cached_agency_spend(agency: str | None = None) -> pd.DataFrame:
     return db.load_agency_spend_df(agency)
 

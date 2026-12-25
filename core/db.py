@@ -1248,9 +1248,20 @@ def update_visk_avatar_path(avatar_path: str, workspace_id: str = "default") -> 
         )
 
 
+def _compute_live_days_left(response_deadline: Any, fallback: int = 14) -> int:
+    """Compute live calendar days remaining from ISO response_deadline so countdowns never go stale."""
+    raw = str(response_deadline or "").strip()[:10]
+    if not raw:
+        return int(fallback)
+    try:
+        return (date.fromisoformat(raw) - date.today()).days
+    except ValueError:
+        return int(fallback)
+
+
 def load_opportunities_df(workspace_id: str = "default") -> pd.DataFrame:
     with db_conn() as conn:
-        return pd.read_sql_query(
+        df = pd.read_sql_query(
             """
             SELECT o.*,
                    COALESCE(b.pwin_score, 50.0) AS pwin_score,
@@ -1258,11 +1269,20 @@ def load_opportunities_df(workspace_id: str = "default") -> pd.DataFrame:
             FROM opportunities o
             LEFT JOIN bid_scorecards b ON o.id = b.opportunity_id
             WHERE o.workspace_id = ?
-            ORDER BY o.golden_hour_days_left ASC, o.estimated_value DESC
             """,
             conn,
             params=(workspace_id,),
         )
+    if not df.empty:
+        df["golden_hour_days_left"] = [
+            _compute_live_days_left(dl, int(fb))
+            for dl, fb in zip(df["response_deadline"], df["golden_hour_days_left"])
+        ]
+        df = df.sort_values(
+            by=["golden_hour_days_left", "estimated_value"],
+            ascending=[True, False],
+        ).reset_index(drop=True)
+    return df
 
 
 def get_opportunity_by_id(opp_id: int, workspace_id: str) -> dict[str, Any] | None:
@@ -1271,7 +1291,13 @@ def get_opportunity_by_id(opp_id: int, workspace_id: str) -> dict[str, Any] | No
             "SELECT * FROM opportunities WHERE id = ? AND workspace_id = ?",
             (int(opp_id), workspace_id),
         ).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        rec = dict(row)
+        rec["golden_hour_days_left"] = _compute_live_days_left(
+            rec.get("response_deadline"), int(rec.get("golden_hour_days_left") or 14)
+        )
+        return rec
 
 
 def update_opportunity_capture_status(
@@ -1697,6 +1723,72 @@ def add_teaming_partner(data: dict[str, Any], workspace_id: str = "default") -> 
         )
 
 
+def update_teaming_partner(partner_id: int, data: dict[str, Any], *, workspace_id: str) -> None:
+    """Update a teaming partner owned strictly by workspace_id."""
+    with db_conn(commit=True) as conn:
+        _assert_partner_owner(conn, partner_id, workspace_id)
+        conn.execute(
+            """
+            UPDATE teaming_partners SET
+                company_name = ?, uei = ?, role_preference = ?, certifications = ?,
+                primary_naics = ?, secondary_naics = ?, clearance_level = ?,
+                agency_experience = ?, past_awards_m = ?, cpars_avg = ?,
+                location = ?, core_capabilities = ?, contact_name = ?, contact_email = ?
+            WHERE id = ? AND workspace_id = ?
+            """,
+            (
+                str(data["company_name"]).strip(),
+                str(data.get("uei", "")).strip(),
+                str(data.get("role_preference", "Prime or Sub")).strip(),
+                str(data.get("certifications", "")).strip(),
+                str(data.get("primary_naics", "")).strip(),
+                str(data.get("secondary_naics", "")).strip(),
+                str(data.get("clearance_level", "Public Trust")).strip(),
+                str(data.get("agency_experience", "")).strip(),
+                float(data.get("past_awards_m", 0.0)),
+                float(data.get("cpars_avg", 4.5)),
+                str(data.get("location", "")).strip(),
+                str(data.get("core_capabilities", "")).strip(),
+                str(data.get("contact_name", "")).strip(),
+                str(data.get("contact_email", "")).strip(),
+                int(partner_id),
+                workspace_id,
+            ),
+        )
+        log_audit_event(
+            workspace_id,
+            "teaming_partner_updated",
+            "teaming_partner",
+            str(partner_id),
+            metadata={"company_name": str(data["company_name"]).strip()},
+            _conn=conn,
+        )
+
+
+def delete_teaming_partner(partner_id: int, *, workspace_id: str) -> bool:
+    """Delete a teaming partner (and cascaded deals) owned strictly by workspace_id."""
+    with db_conn(commit=True) as conn:
+        row = conn.execute(
+            "SELECT company_name FROM teaming_partners WHERE id = ? AND workspace_id = ?",
+            (int(partner_id), workspace_id),
+        ).fetchone()
+        if row is None:
+            raise PermissionError(f"Teaming partner {partner_id} does not belong to workspace '{workspace_id}'.")
+        conn.execute(
+            "DELETE FROM teaming_partners WHERE id = ? AND workspace_id = ?",
+            (int(partner_id), workspace_id),
+        )
+        log_audit_event(
+            workspace_id,
+            "teaming_partner_deleted",
+            "teaming_partner",
+            str(partner_id),
+            metadata={"company_name": str(row["company_name"])},
+            _conn=conn,
+        )
+        return True
+
+
 def load_teaming_deals_df(opp_id: int, workspace_id: str) -> pd.DataFrame:
     with db_conn() as conn:
         return pd.read_sql_query(
@@ -1824,6 +1916,73 @@ def add_past_performance(data: dict[str, Any], workspace_id: str = "default") ->
             metadata={"contract_number": data["contract_number"]},
             _conn=conn,
         )
+
+
+def update_past_performance(pp_id: int, data: dict[str, Any], *, workspace_id: str) -> None:
+    """Update a Past Performance citation owned strictly by workspace_id."""
+    with db_conn(commit=True) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM past_performance WHERE id = ? AND workspace_id = ?",
+            (int(pp_id), workspace_id),
+        ).fetchone()
+        if exists is None:
+            raise PermissionError(f"Past performance {pp_id} does not belong to workspace '{workspace_id}'.")
+        conn.execute(
+            """
+            UPDATE past_performance SET
+                contract_number = ?, project_title = ?, agency = ?, role = ?, naics = ?,
+                contract_value = ?, period_of_performance = ?, cpars_rating = ?,
+                capabilities_tags = ?, quantified_outcomes = ?, reference_contact = ?
+            WHERE id = ? AND workspace_id = ?
+            """,
+            (
+                str(data["contract_number"]).strip(),
+                str(data["project_title"]).strip(),
+                str(data.get("agency", "")).strip(),
+                str(data.get("role", "Prime")).strip(),
+                str(data.get("naics", "")).strip(),
+                float(data.get("contract_value", 0.0)),
+                str(data.get("period_of_performance", "")).strip(),
+                str(data.get("cpars_rating", "Very Good")).strip(),
+                str(data.get("capabilities_tags", "")).strip(),
+                str(data.get("quantified_outcomes", "")).strip(),
+                str(data.get("reference_contact", "")).strip(),
+                int(pp_id),
+                workspace_id,
+            ),
+        )
+        log_audit_event(
+            workspace_id,
+            "past_performance_updated",
+            "past_performance",
+            str(pp_id),
+            metadata={"contract_number": str(data["contract_number"]).strip()},
+            _conn=conn,
+        )
+
+
+def delete_past_performance(pp_id: int, *, workspace_id: str) -> bool:
+    """Delete a Past Performance citation owned strictly by workspace_id."""
+    with db_conn(commit=True) as conn:
+        row = conn.execute(
+            "SELECT contract_number FROM past_performance WHERE id = ? AND workspace_id = ?",
+            (int(pp_id), workspace_id),
+        ).fetchone()
+        if row is None:
+            raise PermissionError(f"Past performance {pp_id} does not belong to workspace '{workspace_id}'.")
+        conn.execute(
+            "DELETE FROM past_performance WHERE id = ? AND workspace_id = ?",
+            (int(pp_id), workspace_id),
+        )
+        log_audit_event(
+            workspace_id,
+            "past_performance_deleted",
+            "past_performance",
+            str(pp_id),
+            metadata={"contract_number": str(row["contract_number"])},
+            _conn=conn,
+        )
+        return True
 
 
 def load_proposal_drafts(opp_id: int, workspace_id: str) -> list[dict[str, Any]]:
@@ -2050,3 +2209,309 @@ def export_workspace_backup_json(workspace_id: str) -> bytes:
         metadata={"opportunity_count": len(opp_ids), "audit_count": len(audits)},
     )
     return payload_bytes
+
+
+def restore_workspace_backup_json(raw_bytes: bytes, *, workspace_id: str) -> dict[str, int]:
+    """Restore a workspace-isolated JSON snapshot strictly into workspace_id (never touches other workspaces or audit history)."""
+    ws = (workspace_id or "default").strip() or "default"
+    try:
+        snap = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid backup JSON file: {exc}") from exc
+
+    if not isinstance(snap, dict) or snap.get("schema_version") != "ghb-backup-v1":
+        raise ValueError("Unsupported backup format. Expected schema_version='ghb-backup-v1'.")
+
+    with db_conn(commit=True) as conn:
+        cur = conn.cursor()
+        ensure_workspace_profile(conn, ws)
+
+        prof = snap.get("company_profile")
+        if isinstance(prof, dict) and prof.get("company_name"):
+            cur.execute(
+                """
+                UPDATE company_profile SET
+                    company_name = ?, uei = ?, cage_code = ?, primary_naics = ?,
+                    secondary_naics = ?, certifications = ?, clearance_level = ?,
+                    gsa_schedules = ?, capabilities_summary = ?, differentiators = ?,
+                    fringe_rate = ?, overhead_rate = ?, ga_rate = ?, target_fee = ?, location = ?
+                WHERE workspace_id = ?
+                """,
+                (
+                    str(prof.get("company_name", "Your Company")),
+                    str(prof.get("uei", "")),
+                    str(prof.get("cage_code", "")),
+                    str(prof.get("primary_naics", "541512")),
+                    str(prof.get("secondary_naics", "")),
+                    str(prof.get("certifications", "")),
+                    str(prof.get("clearance_level", "Public Trust")),
+                    str(prof.get("gsa_schedules", "")),
+                    str(prof.get("capabilities_summary", "")),
+                    str(prof.get("differentiators", "")),
+                    float(prof.get("fringe_rate", 0.31)),
+                    float(prof.get("overhead_rate", 0.42)),
+                    float(prof.get("ga_rate", 0.14)),
+                    float(prof.get("target_fee", 0.08)),
+                    str(prof.get("location", "")),
+                    ws,
+                ),
+            )
+
+        # Clear ONLY the target workspace's domain records (audit_logs stays append-only!)
+        cur.execute("DELETE FROM opportunities WHERE workspace_id = ?", (ws,))
+        cur.execute("DELETE FROM teaming_partners WHERE workspace_id = ?", (ws,))
+        cur.execute("DELETE FROM past_performance WHERE workspace_id = ?", (ws,))
+
+        opp_id_map: dict[int, int] = {}
+        for o in snap.get("opportunities") or []:
+            if not isinstance(o, dict) or not o.get("notice_id"):
+                continue
+            cur.execute(
+                """
+                INSERT INTO opportunities (
+                    workspace_id, notice_id, title, agency, sub_agency, notice_type, set_aside, naics, psc,
+                    estimated_value, response_deadline, posted_date, golden_hour_days_left,
+                    golden_hour_stage, capture_status, incumbent_name, incumbent_contract_id,
+                    incumbent_expiration, incumbent_ceiling, incumbent_obligated,
+                    incumbent_vulnerability, clearance_required, contract_vehicle,
+                    co_name, co_email, place_of_performance, description, shaping_actions, source, sam_url
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ws,
+                    str(o["notice_id"]),
+                    str(o.get("title", "Untitled")),
+                    str(o.get("agency", "Federal Agency")),
+                    str(o.get("sub_agency", "")),
+                    str(o.get("notice_type", "Sources Sought")),
+                    str(o.get("set_aside", "Unrestricted")),
+                    str(o.get("naics", "541512")),
+                    str(o.get("psc", "D302")),
+                    float(o.get("estimated_value", 0.0)),
+                    str(o.get("response_deadline", date.today().isoformat())),
+                    str(o.get("posted_date", date.today().isoformat())),
+                    int(o.get("golden_hour_days_left", 14)),
+                    str(o.get("golden_hour_stage", "Prime Golden Hour")),
+                    str(o.get("capture_status", "Tracking")),
+                    o.get("incumbent_name"),
+                    o.get("incumbent_contract_id"),
+                    o.get("incumbent_expiration"),
+                    float(o.get("incumbent_ceiling") or 0.0),
+                    float(o.get("incumbent_obligated") or 0.0),
+                    o.get("incumbent_vulnerability"),
+                    str(o.get("clearance_required", "Public Trust")),
+                    str(o.get("contract_vehicle", "Open Market")),
+                    o.get("co_name"),
+                    o.get("co_email"),
+                    o.get("place_of_performance"),
+                    str(o.get("description", "")),
+                    str(o.get("shaping_actions", "")),
+                    str(o.get("source", "Backup Restore")),
+                    str(o.get("sam_url", "https://sam.gov")),
+                ),
+            )
+            if o.get("id") is not None:
+                opp_id_map[int(o["id"])] = int(cur.lastrowid)
+
+        partner_id_map: dict[int, int] = {}
+        for p in snap.get("teaming_partners") or []:
+            if not isinstance(p, dict) or not p.get("company_name"):
+                continue
+            cur.execute(
+                """
+                INSERT INTO teaming_partners (
+                    workspace_id, company_name, uei, role_preference, certifications, primary_naics,
+                    secondary_naics, clearance_level, agency_experience, past_awards_m,
+                    cpars_avg, location, core_capabilities, contact_name, contact_email
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ws,
+                    str(p["company_name"]),
+                    str(p.get("uei", "")),
+                    str(p.get("role_preference", "Prime or Sub")),
+                    str(p.get("certifications", "")),
+                    str(p.get("primary_naics", "")),
+                    str(p.get("secondary_naics", "")),
+                    str(p.get("clearance_level", "Public Trust")),
+                    str(p.get("agency_experience", "")),
+                    float(p.get("past_awards_m", 0.0)),
+                    float(p.get("cpars_avg", 4.5)),
+                    str(p.get("location", "")),
+                    str(p.get("core_capabilities", "")),
+                    str(p.get("contact_name", "")),
+                    str(p.get("contact_email", "")),
+                ),
+            )
+            if p.get("id") is not None:
+                partner_id_map[int(p["id"])] = int(cur.lastrowid)
+
+        pp_count = 0
+        for pp in snap.get("past_performance") or []:
+            if not isinstance(pp, dict) or not pp.get("contract_number"):
+                continue
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO past_performance (
+                    workspace_id, contract_number, project_title, agency, role, naics, contract_value,
+                    period_of_performance, cpars_rating, capabilities_tags,
+                    quantified_outcomes, reference_contact
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ws,
+                    str(pp["contract_number"]),
+                    str(pp.get("project_title", "")),
+                    str(pp.get("agency", "")),
+                    str(pp.get("role", "Prime")),
+                    str(pp.get("naics", "")),
+                    float(pp.get("contract_value", 0.0)),
+                    str(pp.get("period_of_performance", "")),
+                    str(pp.get("cpars_rating", "Very Good")),
+                    str(pp.get("capabilities_tags", "")),
+                    str(pp.get("quantified_outcomes", "")),
+                    str(pp.get("reference_contact", "")),
+                ),
+            )
+            pp_count += 1
+
+        for b in snap.get("bid_scorecards") or []:
+            if not isinstance(b, dict) or b.get("opportunity_id") is None:
+                continue
+            new_oid = opp_id_map.get(int(b["opportunity_id"]))
+            if not new_oid:
+                continue
+            cur.execute(
+                """
+                INSERT INTO bid_scorecards (
+                    opportunity_id, customer_intimacy, technical_fit, past_performance,
+                    incumbent_vulnerability, set_aside_advantage, price_competitiveness,
+                    teaming_readiness, proposal_bandwidth, pwin_score, recommendation, rationale
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_oid,
+                    int(b.get("customer_intimacy", 3)),
+                    int(b.get("technical_fit", 3)),
+                    int(b.get("past_performance", 3)),
+                    int(b.get("incumbent_vulnerability", 3)),
+                    int(b.get("set_aside_advantage", 3)),
+                    int(b.get("price_competitiveness", 3)),
+                    int(b.get("teaming_readiness", 3)),
+                    int(b.get("proposal_bandwidth", 3)),
+                    float(b.get("pwin_score", 50.0)),
+                    str(b.get("recommendation", "Conditional Go")),
+                    str(b.get("rationale", "")),
+                ),
+            )
+
+        for pl in snap.get("pricing_lines") or []:
+            if not isinstance(pl, dict) or pl.get("opportunity_id") is None:
+                continue
+            new_oid = opp_id_map.get(int(pl["opportunity_id"]))
+            if not new_oid:
+                continue
+            cur.execute(
+                "INSERT INTO pricing_lines (opportunity_id, lcat, fte, annual_hours, base_hourly_rate, role_owner) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    new_oid,
+                    str(pl.get("lcat", "")),
+                    float(pl.get("fte", 1.0)),
+                    int(pl.get("annual_hours", 1920)),
+                    float(pl.get("base_hourly_rate", 75.0)),
+                    str(pl.get("role_owner", "Prime")),
+                ),
+            )
+
+        for ci in snap.get("compliance_items") or []:
+            if not isinstance(ci, dict) or ci.get("opportunity_id") is None:
+                continue
+            new_oid = opp_id_map.get(int(ci["opportunity_id"]))
+            if not new_oid:
+                continue
+            cur.execute(
+                """
+                INSERT INTO compliance_items (
+                    opportunity_id, req_id, section, category, requirement_text,
+                    source_citation, volume, owner, status, risk_level, compliance_notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_oid,
+                    str(ci.get("req_id", "REQ")),
+                    str(ci.get("section", "Section C / PWS")),
+                    str(ci.get("category", "Mandatory Requirement")),
+                    str(ci.get("requirement_text", "")),
+                    str(ci.get("source_citation", "")),
+                    str(ci.get("volume", "Vol I - Technical")),
+                    str(ci.get("owner", "Capture Lead")),
+                    str(ci.get("status", "Not Started")),
+                    str(ci.get("risk_level", "Medium")),
+                    str(ci.get("compliance_notes", "")),
+                ),
+            )
+
+        deal_count = 0
+        for td in snap.get("teaming_deals") or []:
+            if not isinstance(td, dict) or td.get("opportunity_id") is None or td.get("partner_id") is None:
+                continue
+            new_oid = opp_id_map.get(int(td["opportunity_id"]))
+            new_pid = partner_id_map.get(int(td["partner_id"]))
+            if not (new_oid and new_pid):
+                continue
+            cur.execute(
+                """
+                INSERT INTO teaming_deals (opportunity_id, partner_id, proposed_role, workshare_pct, nda_status, ta_status, notes)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_oid,
+                    new_pid,
+                    str(td.get("proposed_role", "Subcontractor")),
+                    float(td.get("workshare_pct", 25.0)),
+                    str(td.get("nda_status", "Not Started")),
+                    str(td.get("ta_status", "Not Started")),
+                    str(td.get("notes", "")),
+                ),
+            )
+            deal_count += 1
+
+        draft_count = 0
+        for dr in snap.get("proposal_drafts") or []:
+            if not isinstance(dr, dict) or dr.get("opportunity_id") is None:
+                continue
+            new_oid = opp_id_map.get(int(dr["opportunity_id"]))
+            if not new_oid:
+                continue
+            cur.execute(
+                """
+                INSERT INTO proposal_drafts (opportunity_id, section_name, win_themes, draft_markdown, status)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    new_oid,
+                    str(dr.get("section_name", "Narrative")),
+                    str(dr.get("win_themes", "[]")),
+                    str(dr.get("draft_markdown", "")),
+                    str(dr.get("status", "Pink Team")),
+                ),
+            )
+            draft_count += 1
+
+        counts = {
+            "opportunities": len(opp_id_map),
+            "partners": len(partner_id_map),
+            "past_performance": pp_count,
+            "teaming_deals": deal_count,
+            "proposal_drafts": draft_count,
+        }
+        log_audit_event(
+            ws,
+            "workspace_backup_restored",
+            "workspace",
+            ws,
+            artifact_bytes=raw_bytes,
+            metadata={"source_workspace": str(snap.get("workspace_id", "")), **counts},
+            _conn=conn,
+        )
+        return counts

@@ -334,6 +334,38 @@ with col_ops:
                     )
                     st.rerun()
 
+        if not is_read_only_demo():
+            with st.expander("Restore workspace from JSON backup", expanded=False):
+                backup_upload = st.file_uploader(
+                    "Upload a Golden Hour Bid backup (.json)",
+                    type=["json"],
+                    key=f"profile_restore_upload_{ws_id}",
+                )
+                confirm_restore = st.checkbox(
+                    f"Replace current opportunities, partners, CPARS, and drafts in `{ws_id}` with this backup (audit history is preserved)",
+                    key=f"profile_restore_confirm_{ws_id}",
+                )
+                if st.button(
+                    "Restore backup into active workspace",
+                    type="secondary",
+                    icon=":material/restore:",
+                    disabled=(backup_upload is None) or (not confirm_restore),
+                    key=f"profile_restore_btn_{ws_id}",
+                ):
+                    if backup_upload is not None and guard_writable("Restoring workspace backup"):
+                        try:
+                            restored = db.restore_workspace_backup_json(backup_upload.getvalue(), workspace_id=ws_id)
+                            st.session_state.pop("selected_opp_id", None)
+                            clear_data_cache()
+                            st.success(
+                                f"Restored {restored['opportunities']} opportunities, {restored['partners']} partners, "
+                                f"{restored['past_performance']} CPARS citations, and {restored['proposal_drafts']} drafts into `{ws_id}`.",
+                                title="Workspace restored",
+                            )
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc), title="Invalid backup file")
+
     with st.container(border=True):
         card_header("Pre-deploy persistence & security diagnostics", "Live Railway / production readiness checks")
         auth_active = bool(os.environ.get("GHB_ACCESS_KEY") or os.environ.get("GHB_WORKSPACE_KEYS"))

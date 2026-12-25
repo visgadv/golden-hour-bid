@@ -558,3 +558,68 @@ else:
                 hide_index=True,
                 alt="Past performance citations vault ranked by relevance to the active opportunity",
             )
+
+            @st.dialog("Edit Past Performance citation", width="medium")
+            def edit_pp_dialog(pp_row: dict) -> None:
+                with st.form(f"edit_pp_form_{pp_row['id']}"):
+                    c1, c2 = st.columns(2)
+                    cnum = c1.text_input("Contract / task order number", value=str(pp_row["contract_number"]))
+                    agency = c2.text_input("Agency", value=str(pp_row["agency"]))
+                    title = st.text_input("Project title", value=str(pp_row["project_title"]))
+                    c3, c4, c5 = st.columns(3)
+                    role_opts = ["Prime", "Subcontractor", "JV Managing Member"]
+                    role = c3.selectbox("Role", role_opts, index=role_opts.index(pp_row["role"]) if pp_row["role"] in role_opts else 0)
+                    naics = c4.text_input("NAICS", value=str(pp_row["naics"]))
+                    val_m = c5.number_input("Value ($M)", min_value=0.1, max_value=5000.0, value=round(float(pp_row["contract_value"]) / 1e6, 2), step=0.5)
+                    c6, c7 = st.columns(2)
+                    pop = c6.text_input("Period of performance", value=str(pp_row["period_of_performance"]))
+                    cpars_opts = ["Exceptional", "Very Good", "Satisfactory"]
+                    cpars = c7.selectbox("CPARS rating", cpars_opts, index=cpars_opts.index(pp_row["cpars_rating"]) if pp_row["cpars_rating"] in cpars_opts else 1)
+                    tags = st.text_input("Capability tags", value=str(pp_row["capabilities_tags"]))
+                    outcomes = st.text_area("Quantified outcomes & metrics", value=str(pp_row["quantified_outcomes"]), height=85)
+                    ref = st.text_input("COR / reference contact", value=str(pp_row["reference_contact"]))
+                    if st.form_submit_button("Save citation changes", type="primary", width="stretch", disabled=is_read_only_demo()):
+                        if guard_writable("Updating past performance"):
+                            if not cnum.strip() or not title.strip():
+                                st.error("Contract number and project title are required.")
+                            else:
+                                db.update_past_performance(
+                                    int(pp_row["id"]),
+                                    {
+                                        "contract_number": cnum.strip(),
+                                        "project_title": title.strip(),
+                                        "agency": agency.strip(),
+                                        "role": role,
+                                        "naics": naics.strip(),
+                                        "contract_value": float(val_m) * 1e6,
+                                        "period_of_performance": pop.strip(),
+                                        "cpars_rating": cpars,
+                                        "capabilities_tags": tags.strip(),
+                                        "quantified_outcomes": outcomes.strip(),
+                                        "reference_contact": ref.strip(),
+                                    },
+                                    workspace_id=ws_id,
+                                )
+                                clear_data_cache()
+                                st.toast("Past performance citation updated.")
+                                st.rerun()
+
+            if not is_read_only_demo():
+                st.divider()
+                pp_map = {int(r["id"]): f"{r['contract_number']} — {r['project_title']}" for _, r in show_pp.iterrows()}
+                mc1, mc2, mc3 = st.columns([3, 1, 1], vertical_alignment="bottom")
+                chosen_pp_id = mc1.selectbox(
+                    "Manage citation",
+                    options=list(pp_map.keys()),
+                    format_func=lambda pid: pp_map[pid],
+                    key=f"manage_pp_sel_{ws_id}",
+                )
+                if mc2.button("Edit", icon=":material/edit:", type="secondary", width="stretch", key=f"edit_pp_btn_{ws_id}"):
+                    sel_row = show_pp.loc[show_pp["id"] == int(chosen_pp_id)].iloc[0].to_dict()
+                    edit_pp_dialog(sel_row)
+                if mc3.button("Delete", icon=":material/delete:", type="secondary", width="stretch", key=f"del_pp_btn_{ws_id}"):
+                    if guard_writable("Deleting past performance"):
+                        db.delete_past_performance(int(chosen_pp_id), workspace_id=ws_id)
+                        clear_data_cache()
+                        st.toast("Past performance citation deleted.")
+                        st.rerun()

@@ -297,6 +297,82 @@ with st.container(border=True):
             alt="Ranked teaming partner candidates scored by set-aside gap closure, clearance, and agency experience",
         )
 
+        @st.dialog("Edit teaming partner", width="medium")
+        def edit_partner_dialog(p_row: dict) -> None:
+            with st.form(f"edit_partner_form_{p_row['id']}"):
+                c1, c2 = st.columns(2)
+                p_name = c1.text_input("Company name", value=str(p_row["company_name"]))
+                p_uei = c2.text_input("UEI", value=str(p_row["uei"]))
+                c3, c4 = st.columns(2)
+                role_opts = ["Prime or Sub", "Prime", "Subcontractor", "Large Prime"]
+                p_role = c3.selectbox(
+                    "Role preference",
+                    role_opts,
+                    index=role_opts.index(p_row["role_preference"]) if p_row["role_preference"] in role_opts else 0,
+                )
+                p_certs = c4.text_input("Certifications", value=str(p_row["certifications"]))
+                c5, c6, c7 = st.columns(3)
+                p_naics = c5.text_input("Primary NAICS", value=str(p_row["primary_naics"]))
+                clr_opts = ["None", "Public Trust", "Secret", "Top Secret", "Top Secret / SCI"]
+                p_clr = c6.selectbox(
+                    "Clearance",
+                    clr_opts,
+                    index=clr_opts.index(p_row["clearance_level"]) if p_row["clearance_level"] in clr_opts else 1,
+                )
+                p_cpars = c7.number_input("Avg CPARS (1-5)", 1.0, 5.0, float(p_row["cpars_avg"]), 0.1)
+                p_agencies = st.text_input("Agency experience", value=str(p_row["agency_experience"]))
+                p_caps = st.text_area("Core capabilities", value=str(p_row["core_capabilities"]), height=70)
+                c8, c9 = st.columns(2)
+                p_contact = c8.text_input("BD contact name", value=str(p_row["contact_name"]))
+                p_email = c9.text_input("BD contact email", value=str(p_row["contact_email"]))
+                if st.form_submit_button("Save partner changes", type="primary", width="stretch", disabled=is_read_only_demo()):
+                    if guard_writable("Updating partner"):
+                        if not p_name.strip():
+                            st.error("Company name is required.")
+                        else:
+                            db.update_teaming_partner(
+                                int(p_row["id"]),
+                                {
+                                    "company_name": p_name.strip(),
+                                    "uei": p_uei.strip(),
+                                    "role_preference": p_role,
+                                    "certifications": p_certs.strip(),
+                                    "primary_naics": p_naics.strip(),
+                                    "secondary_naics": str(p_row.get("secondary_naics") or ""),
+                                    "clearance_level": p_clr,
+                                    "agency_experience": p_agencies.strip(),
+                                    "past_awards_m": float(p_row.get("past_awards_m") or 0.0),
+                                    "cpars_avg": float(p_cpars),
+                                    "location": str(p_row.get("location") or ""),
+                                    "core_capabilities": p_caps.strip(),
+                                    "contact_name": p_contact.strip(),
+                                    "contact_email": p_email.strip(),
+                                },
+                                workspace_id=ws_id,
+                            )
+                            clear_data_cache()
+                            st.toast(f"Updated {p_name.strip()}.")
+                            st.rerun()
+
+        if not is_read_only_demo():
+            pm1, pm2, pm3 = st.columns([3, 1, 1], vertical_alignment="bottom")
+            pm_map = {int(r["id"]): f"{r['company_name']} ({r['certifications']})" for _, r in ranked_df.iterrows()}
+            chosen_manage_pid = pm1.selectbox(
+                "Manage partner directory entry",
+                options=list(pm_map.keys()),
+                format_func=lambda pid: pm_map[pid],
+                key=f"manage_partner_sel_{ws_id}",
+            )
+            if pm2.button("Edit", icon=":material/edit:", type="secondary", width="stretch", key=f"edit_partner_btn_{ws_id}"):
+                p_sel_row = ranked_df.loc[ranked_df["id"] == int(chosen_manage_pid)].iloc[0].to_dict()
+                edit_partner_dialog(p_sel_row)
+            if pm3.button("Delete", icon=":material/delete:", type="secondary", width="stretch", key=f"del_partner_btn_{ws_id}"):
+                if guard_writable("Deleting partner"):
+                    db.delete_teaming_partner(int(chosen_manage_pid), workspace_id=ws_id)
+                    clear_data_cache()
+                    st.toast("Partner deleted from workspace directory.")
+                    st.rerun()
+
         st.divider()
         st.markdown("**Add or update partner on this bid team**")
         with st.form(f"assign_partner_form_{opp_id}"):

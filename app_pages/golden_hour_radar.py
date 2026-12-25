@@ -43,11 +43,13 @@ def opportunity_drawer(opp_id: int) -> None:
     st.markdown(f"### {opp['title']}")
     st.caption(f"`{opp['notice_id']}` · {opp['agency']} — {opp['sub_agency']} · Workspace `{ws_id}`")
 
+    days_rem = int(opp["golden_hour_days_left"])
+    days_label = f"{abs(days_rem)}d overdue" if days_rem < 0 else ("Due today" if days_rem == 0 else f"{days_rem}d left")
     with st.container(horizontal=True):
         st.badge(opp["notice_type"], icon=":material/wb_twilight:", color="orange")
         st.badge(opp["set_aside"], icon=":material/verified:", color="green")
         st.badge(opp["clearance_required"], icon=":material/shield:", color="blue")
-        st.badge(f"{opp['golden_hour_days_left']}d left", icon=":material/schedule:", color="red")
+        st.badge(days_label, icon=":material/schedule:", color="red")
 
     st.space("small")
     st.table(

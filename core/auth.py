@@ -4,10 +4,38 @@ from __future__ import annotations
 
 import hmac
 import os
+import threading
+import time
 
 import streamlit as st
 
 from core import db
+
+_AUTH_LOCK = threading.Lock()
+_FAILED_ATTEMPTS: dict[str, tuple[int, float]] = {}  # key -> (fail_count, locked_until_monotonic)
+MAX_FAILED_BEFORE_LOCKOUT = 5
+BASE_LOCKOUT_SECONDS = 30.0
+MAX_LOCKOUT_SECONDS = 300.0
+
+
+def reset_auth_rate_limits() -> None:
+    """Clear in-memory auth throttle counters (used on successful unlock or in tests)."""
+    with _AUTH_LOCK:
+        _FAILED_ATTEMPTS.clear()
+
+
+def get_lockout_remaining_seconds(workspace_id: str) -> int:
+    """Return remaining lockout seconds for workspace_id (0 if not currently throttled)."""
+    key = (workspace_id or "default").strip().lower()
+    now = time.monotonic()
+    with _AUTH_LOCK:
+        entry = _FAILED_ATTEMPTS.get(key)
+        if not entry:
+            return 0
+        _, locked_until = entry
+        if locked_until > now:
+            return int(locked_until - now) + 1
+    return 0
 
 
 def is_production_env() -> bool:
@@ -53,11 +81,23 @@ def get_authorized_workspaces() -> set[str]:
 
 
 def verify_and_authorize_workspace(workspace_id: str, provided_key: str) -> bool:
-    """Verify provided_key against the exact workspace_id key using constant-time comparison."""
-    keys = parse_workspace_keys()
+    """Verify provided_key against the exact workspace_id key with constant-time check & brute-force lockout."""
     ws = workspace_id.strip()
+    ws_key = (ws or "default").lower()
+    now = time.monotonic()
+
+    with _AUTH_LOCK:
+        fail_count, locked_until = _FAILED_ATTEMPTS.get(ws_key, (0, 0.0))
+        if locked_until > now:
+            if ws:
+                db.log_audit_event(ws, "workspace_unlock_throttled", "auth", ws, metadata={"fail_count": fail_count})
+            return False
+
+    keys = parse_workspace_keys()
     expected = keys.get(ws)
     if expected and hmac.compare_digest(provided_key.strip(), expected):
+        with _AUTH_LOCK:
+            _FAILED_ATTEMPTS.pop(ws_key, None)
         unlocked = get_authorized_workspaces()
         unlocked.add(ws)
         st.session_state.authorized_workspaces = unlocked
@@ -65,8 +105,23 @@ def verify_and_authorize_workspace(workspace_id: str, provided_key: str) -> bool
         st.session_state.demo_read_only = False
         db.log_audit_event(ws, "workspace_unlocked", "auth", ws, metadata={"method": "workspace_key"})
         return True
+
+    with _AUTH_LOCK:
+        fail_count, _ = _FAILED_ATTEMPTS.get(ws_key, (0, 0.0))
+        fail_count += 1
+        if fail_count >= MAX_FAILED_BEFORE_LOCKOUT:
+            backoff = min(MAX_LOCKOUT_SECONDS, BASE_LOCKOUT_SECONDS * (2 ** (fail_count - MAX_FAILED_BEFORE_LOCKOUT)))
+            _FAILED_ATTEMPTS[ws_key] = (fail_count, now + backoff)
+        else:
+            _FAILED_ATTEMPTS[ws_key] = (fail_count, 0.0)
     if ws:
-        db.log_audit_event(ws, "workspace_unlock_denied", "auth", ws, metadata={"reason": "invalid_key_or_workspace"})
+        db.log_audit_event(
+            ws,
+            "workspace_unlock_denied",
+            "auth",
+            ws,
+            metadata={"reason": "invalid_key_or_workspace", "fail_count": fail_count},
+        )
     return False
 
 

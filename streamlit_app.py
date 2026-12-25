@@ -74,11 +74,24 @@ if not auth.is_workspace_authorized(ws_id):
                 req_ws = st.text_input("Workspace ID", value=ws_id)
                 req_key = st.text_input("Workspace access key", type="password", placeholder="Enter matching workspace key...")
                 if st.form_submit_button("Unlock workspace", type="primary", width="stretch"):
-                    if auth.verify_and_authorize_workspace(req_ws, req_key):
+                    wait_sec = auth.get_lockout_remaining_seconds(req_ws)
+                    if wait_sec > 0:
+                        st.error(
+                            f"Too many failed attempts for `{req_ws.strip() or ws_id}`. Try again in {wait_sec}s.",
+                            title="Temporarily throttled",
+                        )
+                    elif auth.verify_and_authorize_workspace(req_ws, req_key):
                         st.session_state.pop("selected_opp_id", None)
                         st.rerun()
                     else:
-                        st.error("Invalid Workspace ID or access key.", title="Access denied")
+                        wait_after = auth.get_lockout_remaining_seconds(req_ws)
+                        if wait_after > 0:
+                            st.error(
+                                f"Invalid Workspace ID or access key. Locked out for {wait_after}s.",
+                                title="Access denied",
+                            )
+                        else:
+                            st.error("Invalid Workspace ID or access key.", title="Access denied")
         if db.is_demo_mode_allowed():
             if st.button("Open Read-Only Demo Sandbox", icon=":material/visibility:", type="secondary"):
                 db.seed_workspace_sample_bids("demo", reset_existing=False)

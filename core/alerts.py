@@ -7,11 +7,29 @@ import smtplib
 from datetime import date, datetime, timezone
 from email.message import EmailMessage
 from typing import Any
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
 
 from core import db
+
+ALLOWED_SLACK_HOSTS = {"hooks.slack.com", "hooks.gov-slack.com"}
+
+
+def validate_slack_webhook_url(url: str) -> tuple[bool, str]:
+    """Strict SSRF guard: allow only official Slack / GovCloud Slack incoming webhook URLs."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme != "https":
+        return False, "Slack webhook URL must use https://."
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_SLACK_HOSTS:
+        return False, "Only official Slack incoming webhooks (hooks.slack.com or hooks.gov-slack.com) are allowed."
+    if not parsed.path.startswith("/services/"):
+        return False, "Slack webhook path must begin with /services/."
+    if parsed.username or parsed.password:
+        return False, "Webhook URL must not contain embedded credentials."
+    return True, ""
 
 
 def get_alert_channel_status() -> dict[str, bool]:
@@ -126,12 +144,15 @@ def send_slack_alert(digest: dict[str, Any], workspace_id: str, webhook_url: str
     url = (webhook_url or os.environ.get("SLACK_WEBHOOK_URL", "")).strip()
     if not url:
         return False, "Set SLACK_WEBHOOK_URL in Railway Variables (or paste a webhook URL) to send Slack alerts."
-    if not url.startswith("https://"):
-        return False, "Slack webhook URL must start with https://."
+    ok_url, url_err = validate_slack_webhook_url(url)
+    if not ok_url:
+        return False, url_err
 
     payload = {"text": f"*{digest['subject']}*\n```{digest['text_body']}```"}
     try:
-        resp = requests.post(url, json=payload, timeout=15)
+        resp = requests.post(url, json=payload, timeout=15, allow_redirects=False)
+        if 300 <= resp.status_code < 400:
+            return False, "Slack webhook returned a redirect, which is blocked for security."
         resp.raise_for_status()
     except requests.RequestException as exc:
         return False, f"Slack delivery failed ({type(exc).__name__}). Verify the webhook URL."

@@ -44,8 +44,9 @@ class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
             os.environ.pop(k, None)
         os.chdir(GHB_ROOT)
 
-        from core import db
+        from core import auth, db
 
+        auth.reset_auth_rate_limits()
         db.init_db("default")
 
     def tearDown(self) -> None:
@@ -561,14 +562,116 @@ class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
 
         mock_slack = MagicMock()
         mock_slack.status_code = 200
-        with patch("core.alerts.requests.post", return_value=mock_slack):
+        with patch("core.alerts.requests.post", return_value=mock_slack) as mock_post:
             ok_s, _ = alerts.send_slack_alert(digest, "default", webhook_url="https://hooks.slack.com/services/T/B/X")
             self.assertTrue(ok_s)
+            self.assertFalse(mock_post.call_args.kwargs.get("allow_redirects", True))
         audit_actions = set(db.load_audit_logs_df("default")["action"].tolist())
         self.assertIn("alert_digest_sent", audit_actions)
 
     # -----------------------------------------------------------------------
-    # 10. All 6 App Routes + Dark/Light Mode + Ask Visk Help AppTest Smoke Check
+    # 10. Tightening Pass: Live Days Left, Slack SSRF, Auth Lockout, CRUD & Backup Restore
+    # -----------------------------------------------------------------------
+    def test_tightening_live_countdown_ssrf_lockout_crud_and_restore(self) -> None:
+        from datetime import date, timedelta
+        from core import alerts, auth, db
+
+        # 1. Dynamic live golden_hour_days_left (never stale!)
+        due_in_3 = (date.today() + timedelta(days=3)).isoformat()
+        overdue_2 = (date.today() - timedelta(days=2)).isoformat()
+        oid_soon = db.upsert_opportunity(
+            {
+                "notice_id": "LIVE-SOON-01",
+                "title": "Soon Due",
+                "agency": "VA",
+                "notice_type": "Sources Sought",
+                "response_deadline": due_in_3,
+                "golden_hour_days_left": 99,  # stale DB value should be ignored on read
+            },
+            workspace_id="ws_tight",
+        )
+        oid_over = db.upsert_opportunity(
+            {
+                "notice_id": "LIVE-OVER-02",
+                "title": "Overdue Bid",
+                "agency": "DHS",
+                "notice_type": "RFP / Solicitation",
+                "response_deadline": overdue_2,
+                "golden_hour_days_left": 45,
+            },
+            workspace_id="ws_tight",
+        )
+        self.assertEqual(db.get_opportunity_by_id(oid_soon, workspace_id="ws_tight")["golden_hour_days_left"], 3)
+        self.assertEqual(db.get_opportunity_by_id(oid_over, workspace_id="ws_tight")["golden_hour_days_left"], -2)
+        tight_df = db.load_opportunities_df("ws_tight")
+        self.assertEqual(int(tight_df.loc[tight_df["id"] == oid_soon, "golden_hour_days_left"].iloc[0]), 3)
+        self.assertEqual(int(tight_df.loc[tight_df["id"] == oid_over, "golden_hour_days_left"].iloc[0]), -2)
+
+        # 2. Slack SSRF strict allowlist
+        for bad_url in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://evil.example.com/services/T/B/X",
+            "http://hooks.slack.com/services/T/B/X",
+            "https://hooks.slack.com/not-services/abc",
+            "https://user:pass@hooks.slack.com/services/T/B/X",
+        ]:
+            ok_u, _ = alerts.validate_slack_webhook_url(bad_url)
+            self.assertFalse(ok_u, f"Expected SSRF rejection for {bad_url}")
+        self.assertTrue(alerts.validate_slack_webhook_url("https://hooks.slack.com/services/T00/B00/XXX")[0])
+        self.assertTrue(alerts.validate_slack_webhook_url("https://hooks.gov-slack.com/services/T00/B00/XXX")[0])
+
+        # 3. Auth gate brute-force lockout
+        os.environ["GHB_WORKSPACE_KEYS"] = "ws_lock:real-secret"
+        auth.reset_auth_rate_limits()
+        for _ in range(auth.MAX_FAILED_BEFORE_LOCKOUT):
+            self.assertFalse(auth.verify_and_authorize_workspace("ws_lock", "bad-guess"))
+        self.assertGreater(auth.get_lockout_remaining_seconds("ws_lock"), 0)
+        # Even the real key is rejected while locked out
+        self.assertFalse(auth.verify_and_authorize_workspace("ws_lock", "real-secret"))
+        lock_actions = set(db.load_audit_logs_df("ws_lock")["action"].tolist())
+        self.assertIn("workspace_unlock_throttled", lock_actions)
+        auth.reset_auth_rate_limits()
+        os.environ.pop("GHB_WORKSPACE_KEYS", None)
+
+        # 4. Past Performance & Teaming Partner Edit/Delete + IDOR guard
+        db.seed_workspace_sample_bids("ws_crud_a", reset_existing=True)
+        db.seed_workspace_sample_bids("ws_crud_b", reset_existing=True)
+        pp_row = db.load_past_performance_df("ws_crud_a").iloc[0].to_dict()
+        partner_row = db.load_teaming_partners_df("ws_crud_a").iloc[0].to_dict()
+
+        with self.assertRaises(PermissionError):
+            db.update_past_performance(int(pp_row["id"]), {**pp_row, "project_title": "Hijack"}, workspace_id="ws_crud_b")
+        with self.assertRaises(PermissionError):
+            db.delete_past_performance(int(pp_row["id"]), workspace_id="ws_crud_b")
+        with self.assertRaises(PermissionError):
+            db.update_teaming_partner(int(partner_row["id"]), {**partner_row, "company_name": "Hijack"}, workspace_id="ws_crud_b")
+        with self.assertRaises(PermissionError):
+            db.delete_teaming_partner(int(partner_row["id"]), workspace_id="ws_crud_b")
+
+        db.update_past_performance(int(pp_row["id"]), {**pp_row, "project_title": "Updated CPARS"}, workspace_id="ws_crud_a")
+        db.update_teaming_partner(int(partner_row["id"]), {**partner_row, "company_name": "Updated Partner LLC"}, workspace_id="ws_crud_a")
+        self.assertIn("Updated CPARS", db.load_past_performance_df("ws_crud_a")["project_title"].tolist())
+        self.assertIn("Updated Partner LLC", db.load_teaming_partners_df("ws_crud_a")["company_name"].tolist())
+
+        # 5. Full JSON Backup -> Wipe -> Restore round-trip (isolating ws_crud_b)
+        backup_bytes = db.export_workspace_backup_json("ws_crud_a")
+        b_count_before = len(db.load_opportunities_df("ws_crud_b"))
+        restored = db.restore_workspace_backup_json(backup_bytes, workspace_id="ws_crud_a")
+        self.assertGreater(restored["opportunities"], 0)
+        self.assertGreater(restored["partners"], 0)
+        self.assertGreater(restored["past_performance"], 0)
+        self.assertEqual(len(db.load_opportunities_df("ws_crud_b")), b_count_before)
+        ok_chain, _, _ = db.verify_audit_chain("ws_crud_a")
+        self.assertTrue(ok_chain)
+
+        # Owner deletes succeed
+        pp_id_after = int(db.load_past_performance_df("ws_crud_a").iloc[0]["id"])
+        partner_id_after = int(db.load_teaming_partners_df("ws_crud_a").iloc[0]["id"])
+        self.assertTrue(db.delete_past_performance(pp_id_after, workspace_id="ws_crud_a"))
+        self.assertTrue(db.delete_teaming_partner(partner_id_after, workspace_id="ws_crud_a"))
+
+    # -----------------------------------------------------------------------
+    # 11. All 6 App Routes + Dark/Light Mode + Ask Visk Help AppTest Smoke Check
     # -----------------------------------------------------------------------
     def test_apptest_all_routes_render_cleanly(self) -> None:
         from streamlit.testing.v1 import AppTest
