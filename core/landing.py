@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import os
 from typing import Any
 
 import streamlit as st
@@ -314,26 +315,88 @@ def render_public_landing_and_gate(ws_id: str) -> None:
             <img class="ghb-land-hero-bg" src="{THEME_STATIC_URL}/art/golden-hour-bid-promenade.jpeg" alt="Golden Hour Bid Capitol Promenade" />
             <div class="ghb-land-hero-body">
                 <div class="ghb-land-eyebrow">
-                    SOVEREIGN GOVCON CAPTURE &amp; PROPOSAL COMMAND CENTER
+                    BUILT FOR FEDERAL GOVERNMENT CONTRACTORS TIRED OF CLUNKY BIDDING PORTALS
                 </div>
                 <h1 class="ghb-land-title">Win Federal Contracts Before the RFP Drops.</h1>
                 <p class="ghb-land-sub">
-                    Built for Small Business Primes, Capture Directors, and Proposal Managers.
-                    Unify live SAM.gov &amp; USASpending intelligence, deterministic Section C/L/M RFP shredding,
-                    FAR 52.219-14 teaming compliance, Shipley Red-Team AI grading, and boardroom-ready
-                    <code>.docx</code> &amp; watermarked PDF exports inside one isolated workspace.
+                    Purpose-built for Federal Government Contractors (8(a), SDVOSB, HUBZone, WOSB &amp; Small/Mid Primes).
+                    Unify live SAM.gov, USASpending &amp; GSA CALC+ intelligence, deterministic Section C/L/M RFP shredding
+                    (Federal &amp; SLED PDF/Word RFPs), FAR 52.219-14 teaming compliance, Shipley Red-Team AI grading, and
+                    boardroom-ready <code>.docx</code> &amp; watermarked PDF exports inside one isolated workspace.
                 </p>
                 <div class="ghb-land-pills">
                     <span class="ghi-badge ghi-badge-gold">Zero-Training AI Guarantee</span>
                     <span class="ghi-badge ghi-badge-purple">Shipley Red-Team &amp; Section M Grader</span>
                     <span class="ghi-badge ghi-badge-success">SHA-256 Hash-Chained Audit Vault</span>
-                    <span class="ghi-badge ghi-badge-gold">FAR 52.219-14 Workshare Engine</span>
+                    <span class="ghi-badge ghi-badge-gold">Live SAM.gov + GSA CALC+</span>
                 </div>
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+
+    # 1b. Executive Demo & Sandbox Action Bar (high-ticket GovCon conversion bar)
+    booking_url = os.environ.get("GHB_DEMO_BOOKING_URL", "").strip()
+    has_booking_url = booking_url.startswith("https://") or booking_url.startswith("http://")
+    cta_c1, cta_c2, cta_c3 = st.columns([1.3, 1.3, 1.4], vertical_alignment="center")
+    with cta_c1:
+        if has_booking_url:
+            st.link_button(
+                "Book a 10-Min Live Demo",
+                booking_url,
+                type="primary",
+                icon=":material/calendar_month:",
+                width="stretch",
+            )
+        else:
+            with st.popover("Book a 10-Min Live Demo", type="primary", icon=":material/calendar_month:", width="stretch"):
+                st.caption("See Golden Hour Bid run live against your primary NAICS code.")
+                with st.form("landing_demo_request_form", clear_on_submit=True):
+                    dr_name = st.text_input("Your name", placeholder="Alex Morgan")
+                    dr_email = st.text_input("Work email", placeholder="alex@yourgovcon.com")
+                    dr_company = st.text_input("Company name", placeholder="Apex Federal Solutions LLC")
+                    dr_naics = st.text_input("Primary NAICS", placeholder="e.g. 541512")
+                    dr_note = st.text_input("Preferred time / target agency", placeholder="Tue/Thu afternoons EST · DHS or VA")
+                    if st.form_submit_button("Request 10-Min Demo", type="primary", width="stretch"):
+                        if not dr_email.strip() or "@" not in dr_email:
+                            st.error("Please enter a valid work email.")
+                        else:
+                            db.log_audit_event(
+                                "default",
+                                "demo_booking_requested",
+                                "lead",
+                                dr_email.strip().lower(),
+                                metadata={
+                                    "name": dr_name.strip()[:120],
+                                    "company": dr_company.strip()[:160],
+                                    "naics": dr_naics.strip()[:32],
+                                    "note": dr_note.strip()[:240],
+                                },
+                                actor="public_landing",
+                            )
+                            st.success("Demo request received! We'll send your 10-minute calendar invite shortly.")
+    with cta_c2:
+        if db.is_demo_mode_allowed():
+            if st.button(
+                "Explore Live Demo Sandbox",
+                icon=":material/visibility:",
+                type="secondary",
+                width="stretch",
+                key="hero_open_demo_btn",
+            ):
+                db.seed_workspace_sample_bids("demo", reset_existing=False)
+                st.session_state.workspace_id = "demo"
+                st.session_state.demo_read_only = True
+                st.session_state.pop("selected_opp_id", None)
+                st.rerun()
+        else:
+            st.caption("Launch a free 14-day isolated workspace on the right — no credit card required.")
+    with cta_c3:
+        st.caption(
+            "**14-Day Free Trial · 3 Seats · Zero Lock-In**  \n"
+            "Capture Growth **\\$1,495/mo** · Enterprise **\\$2,995/mo**"
+        )
 
     # 2. Executive Value Strip
     st.markdown(
