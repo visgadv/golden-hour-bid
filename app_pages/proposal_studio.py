@@ -11,6 +11,7 @@ from core.docx_export import build_proposal_docx_bytes
 from core.ics_export import build_opportunity_ics
 from core.proposal_engine import (
     build_capability_pdf_bytes,
+    build_one_page_capability_statement_pdf,
     build_watermarked_markdown,
     generate_section_draft,
     generate_win_themes,
@@ -286,6 +287,22 @@ if studio_view == "Proposal & Sources Sought Drafter":
                     audit_id=audit_rec["audit_id"],
                 )
 
+            def _export_one_page_cap_stmt() -> bytes:
+                audit_rec = db.log_audit_event(
+                    ws_id,
+                    "export_capability_statement_pdf",
+                    "opportunity",
+                    str(opp_id),
+                    metadata={"notice_id": opp["notice_id"], "agency": opp["agency"]},
+                )
+                return build_one_page_capability_statement_pdf(
+                    company,
+                    opp,
+                    ranked_pp,
+                    workspace_id=ws_id,
+                    audit_id=audit_rec["audit_id"],
+                )
+
             def _export_ics() -> bytes:
                 data = build_opportunity_ics([opp], workspace_id=ws_id)
                 db.log_audit_event(
@@ -366,6 +383,15 @@ if studio_view == "Proposal & Sources Sought Drafter":
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     icon=":material/article:",
                     key=f"dl_docx_{opp_id}",
+                )
+                st.download_button(
+                    "1-Page Capability Statement (.pdf)",
+                    data=_export_one_page_cap_stmt,
+                    file_name=f"{opp['notice_id']}_Capability_Statement_1Pager.pdf",
+                    mime="application/pdf",
+                    icon=":material/badge:",
+                    key=f"dl_cap_stmt_{opp_id}",
+                    help="Agency-tailored 1-page Federal Capability Statement flyer ready for OSDBU, Industry Days, and Sources Sought.",
                 )
                 st.download_button(
                     "Deadline .ics (48h/24h)",

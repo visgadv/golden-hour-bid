@@ -16,6 +16,16 @@ from reportlab.lib.units import inch
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
+def _xml_safe(text: Any) -> str:
+    """Escape XML special characters for ReportLab Paragraph markup."""
+    return (
+        str(text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
 def _strip_decorative_chrome(text: str) -> str:
     """Strip HTML tags, Streamlit material tokens, emojis, and markdown symbols for clean federal PDFs."""
     cleaned = re.sub(r"<[^>]+>", "", str(text or ""))
@@ -139,7 +149,12 @@ def generate_section_draft(
             f"## 4. Acquisition Strategy & Shaping Recommendations\n"
             f"Based on proven small business capability in NAICS `{opp['naics']}`, **{company['company_name']}** "
             f"respectfully recommends releasing this requirement as a **{opp['set_aside']}** set-aside under **{opp['contract_vehicle']}**. "
-            f"We further recommend structuring a 30-day transition-in CLIN and evaluating technical capability via an agile demonstration.\n"
+            f"We further recommend structuring a 30-day transition-in CLIN and evaluating technical capability via an agile demonstration.\n\n"
+            f"## 5. Market Research Questionnaire Responses (Sources Sought / RFI)\n"
+            f"- **Intent to Prime & Rule-of-Two:** Yes — {company['company_name']} intends to bid as Prime Contractor and will perform >50% of workshare in compliance with FAR 52.219-14.\n"
+            f"- **Recommended Contract Type:** Firm-Fixed-Price (FFP) for core baseline operations with Time & Materials (T&M) / Labor-Hour surge CLINs for emergent mission tasks.\n"
+            f"- **Active Contract Vehicles:** {company['gsa_schedules']}\n"
+            f"- **Key Requirement Alignment:**\n{req_block}\n"
         )
 
     return (
@@ -532,4 +547,235 @@ def build_executive_gate_brief_pdf(
     )
 
     doc.build(story, onFirstPage=_draw_chrome, onLaterPages=_draw_chrome)
+    return buf.getvalue()
+
+
+def build_one_page_capability_statement_pdf(
+    company: dict[str, Any],
+    opp: dict[str, Any],
+    top_pp: pd.DataFrame,
+    *,
+    workspace_id: str = "default",
+    audit_id: str = "",
+) -> bytes:
+    """Build a crisp, agency-tailored 1-Page Federal GovCon Capability Statement PDF (OSDBU / Industry Day ready)."""
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=letter,
+        leftMargin=0.52 * inch,
+        rightMargin=0.52 * inch,
+        topMargin=0.52 * inch,
+        bottomMargin=0.58 * inch,
+    )
+
+    styles = getSampleStyleSheet()
+    navy = colors.HexColor("#15132B")
+    gold = colors.HexColor("#C9962F")
+    cream = colors.HexColor("#FBF6EA")
+    slate = colors.HexColor("#1E293B")
+    muted = colors.HexColor("#475569")
+
+    title_style = ParagraphStyle(
+        "CapTitle",
+        parent=styles["Heading1"],
+        fontName="Helvetica-Bold",
+        fontSize=17,
+        textColor=colors.white,
+        leading=20,
+        spaceAfter=2,
+    )
+    sub_style = ParagraphStyle(
+        "CapSub",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8.8,
+        textColor=colors.HexColor("#F6D98A"),
+        leading=12,
+    )
+    sec_hdr = ParagraphStyle(
+        "CapSec",
+        parent=styles["Heading2"],
+        fontName="Helvetica-Bold",
+        fontSize=9.8,
+        textColor=navy,
+        spaceBefore=6,
+        spaceAfter=3,
+    )
+    body = ParagraphStyle(
+        "CapBody",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8.3,
+        textColor=slate,
+        leading=11.5,
+        spaceAfter=3,
+    )
+    kv_style = ParagraphStyle(
+        "CapKV",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8.0,
+        textColor=slate,
+        leading=11.0,
+        spaceAfter=2.5,
+    )
+
+    sol_id = _strip_decorative_chrome(opp.get("notice_id", "GENERAL"))
+    comp_name = _strip_decorative_chrome(company.get("company_name", "Federal Contractor"))
+    digest = hashlib.sha256(f"{workspace_id}|capstmt|{sol_id}|{comp_name}".encode("utf-8")).hexdigest()[:16]
+
+    def _draw_footer(canvas, doc_obj):
+        canvas.saveState()
+        canvas.setStrokeColor(gold)
+        canvas.setLineWidth(1.0)
+        canvas.line(doc_obj.leftMargin, 0.48 * inch, letter[0] - doc_obj.rightMargin, 0.48 * inch)
+        canvas.setFont("Helvetica", 7.2)
+        canvas.setFillColor(muted)
+        audit_bit = f" | Audit: {audit_id}" if audit_id else ""
+        canvas.drawString(
+            doc_obj.leftMargin,
+            0.33 * inch,
+            f"{comp_name} — Capability Statement tailored for {_strip_decorative_chrome(opp.get('agency', 'Federal Agency'))} ({sol_id})",
+        )
+        canvas.drawRightString(
+            letter[0] - doc_obj.rightMargin,
+            0.33 * inch,
+            f"SHA-256: {digest}{audit_bit} | {date.today().isoformat()}",
+        )
+        canvas.restoreState()
+
+    story: list[Any] = []
+
+    # Executive Header Banner
+    banner_tbl = Table(
+        [
+            [
+                Paragraph(_xml_safe(comp_name.upper()), title_style),
+                Paragraph(
+                    f"<b>CAPABILITY STATEMENT</b><br/>Tailored for {_xml_safe(_strip_decorative_chrome(opp.get('agency', 'Federal Acquisition')))}",
+                    ParagraphStyle("CapTag", parent=sub_style, alignment=2),
+                ),
+            ],
+            [
+                Paragraph(
+                    _xml_safe(
+                        f"{_strip_decorative_chrome(company.get('certifications', 'Small Business'))}  |  "
+                        f"Clearance: {_strip_decorative_chrome(company.get('clearance_level', 'N/A'))}  |  "
+                        f"UEI: {_strip_decorative_chrome(company.get('uei', 'N/A'))}  |  "
+                        f"CAGE: {_strip_decorative_chrome(company.get('cage_code', 'N/A'))}"
+                    ),
+                    sub_style,
+                ),
+                Paragraph(
+                    _xml_safe(f"Target Notice: {sol_id}"),
+                    ParagraphStyle("CapSol", parent=sub_style, alignment=2),
+                ),
+            ],
+        ],
+        colWidths=[4.9 * inch, 2.56 * inch],
+    )
+    banner_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), navy),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                ("TOPPADDING", (0, 0), (-1, 0), 9),
+                ("BOTTOMPADDING", (0, 1), (-1, 1), 8),
+                ("LINEBELOW", (0, 1), (-1, 1), 2.2, gold),
+            ]
+        )
+    )
+    story.append(banner_tbl)
+    story.append(Spacer(1, 8))
+
+    # Two-Column Executive Body: Left (Capabilities & Differentiators) | Right (Corporate Data Snapshot)
+    left_flow = [
+        Paragraph("CORE COMPETENCIES", sec_hdr),
+        Paragraph(_xml_safe(_strip_decorative_chrome(company.get("capabilities_summary", "Federal IT, cybersecurity, and mission delivery."))), body),
+        Paragraph("MISSION ALIGNMENT FOR TARGET REQUIREMENT", sec_hdr),
+        Paragraph(
+            _xml_safe(
+                f"Target: {_strip_decorative_chrome(opp.get('title', ''))} ({_strip_decorative_chrome(opp.get('sub_agency') or opp.get('agency', ''))}). "
+                f"Prepared to prime under {_strip_decorative_chrome(opp.get('set_aside', 'Small Business'))} / NAICS {_strip_decorative_chrome(opp.get('naics', ''))} "
+                f"with rapid transition-in and FAR 52.219-14 compliance."
+            ),
+            body,
+        ),
+        Paragraph("KEY DIFFERENTIATORS", sec_hdr),
+        Paragraph(_xml_safe(_strip_decorative_chrome(company.get("differentiators", "Proven federal delivery with Exceptional CPARS ratings."))), body),
+    ]
+
+    right_flow = [
+        Paragraph("CORPORATE SNAPSHOT", sec_hdr),
+        Paragraph(f"<b>UEI:</b> {_xml_safe(_strip_decorative_chrome(company.get('uei', 'N/A')))}", kv_style),
+        Paragraph(f"<b>CAGE Code:</b> {_xml_safe(_strip_decorative_chrome(company.get('cage_code', 'N/A')))}", kv_style),
+        Paragraph(f"<b>Primary NAICS:</b> {_xml_safe(_strip_decorative_chrome(company.get('primary_naics', 'N/A')))}", kv_style),
+        Paragraph(f"<b>Secondary NAICS:</b> {_xml_safe(_strip_decorative_chrome(company.get('secondary_naics', 'N/A')))}", kv_style),
+        Paragraph(f"<b>Certifications:</b> {_xml_safe(_strip_decorative_chrome(company.get('certifications', 'N/A')))}", kv_style),
+        Paragraph(f"<b>Facility Clearance:</b> {_xml_safe(_strip_decorative_chrome(company.get('clearance_level', 'N/A')))}", kv_style),
+        Paragraph(f"<b>Contract Vehicles:</b> {_xml_safe(_strip_decorative_chrome(company.get('gsa_schedules', 'Open Market')))}", kv_style),
+        Paragraph(f"<b>Headquarters:</b> {_xml_safe(_strip_decorative_chrome(company.get('hq_location', 'United States')))}", kv_style),
+    ]
+
+    two_col = Table([[left_flow, right_flow]], colWidths=[4.85 * inch, 2.61 * inch])
+    two_col.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("BACKGROUND", (1, 0), (1, 0), cream),
+                ("BOX", (1, 0), (1, 0), 0.75, gold),
+                ("LEFTPADDING", (0, 0), (0, 0), 2),
+                ("RIGHTPADDING", (0, 0), (0, 0), 10),
+                ("LEFTPADDING", (1, 0), (1, 0), 8),
+                ("RIGHTPADDING", (1, 0), (1, 0), 8),
+                ("TOPPADDING", (1, 0), (1, 0), 6),
+                ("BOTTOMPADDING", (1, 0), (1, 0), 6),
+            ]
+        )
+    )
+    story.append(two_col)
+    story.append(Spacer(1, 8))
+
+    # Relevant Past Performance Proof Table
+    story.append(Paragraph("RELEVANT FEDERAL PAST PERFORMANCE & CPARS PROOF", sec_hdr))
+    pp_rows = [["Contract / Agency", "Role & Value", "CPARS", "Verified Mission Outcomes"]]
+    if top_pp is not None and not top_pp.empty:
+        for _, r in top_pp.head(3).iterrows():
+            val_m = float(r.get("contract_value", 0.0)) / 1e6
+            pp_rows.append(
+                [
+                    Paragraph(
+                        f"<b>{_xml_safe(_strip_decorative_chrome(r.get('project_title', '')))}</b><br/>"
+                        f"{_xml_safe(_strip_decorative_chrome(r.get('agency', '')))} ({_xml_safe(_strip_decorative_chrome(r.get('contract_number', '')))})",
+                        kv_style,
+                    ),
+                    Paragraph(f"{_xml_safe(_strip_decorative_chrome(r.get('role', 'Prime')))}<br/>${val_m:.1f}M", kv_style),
+                    Paragraph(f"<b>{_xml_safe(_strip_decorative_chrome(r.get('cpars_rating', 'Very Good')))}</b>", kv_style),
+                    Paragraph(_xml_safe(_strip_decorative_chrome(r.get("quantified_outcomes", ""))[:220]), kv_style),
+                ]
+            )
+    else:
+        pp_rows.append(["Past Performance Vault", "Prime", "—", "Add past performance records in Proposal Studio to populate."])
+
+    pp_tbl = Table(pp_rows, colWidths=[2.1 * inch, 0.95 * inch, 0.85 * inch, 3.56 * inch])
+    pp_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), navy),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, 0), 8.0),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("GRID", (0, 0), (-1, -1), 0.45, colors.HexColor("#CBD5E1")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, cream]),
+                ("PADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    story.append(pp_tbl)
+
+    doc.build(story, onFirstPage=_draw_footer, onLaterPages=_draw_footer)
     return buf.getvalue()

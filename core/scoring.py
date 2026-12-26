@@ -156,3 +156,48 @@ def build_pricing_summary(
         "prime_share_pct": round(prime_share_pct, 1),
         "total_fte": round(float(df["fte"].sum()), 1),
     }
+
+
+def build_multiyear_pricing_schedule(
+    annual_labor_total: float,
+    period_years: int = 5,
+    escalation_rate: float = 0.03,
+    annual_odc_travel: float = 0.0,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    """Build a Base + Option Year contract cost volume schedule with labor escalation and ODCs/Travel."""
+    yrs = max(1, min(10, int(period_years)))
+    esc = max(0.0, float(escalation_rate))
+    base_labor = max(0.0, float(annual_labor_total))
+    base_odc = max(0.0, float(annual_odc_travel))
+
+    rows: list[dict[str, Any]] = []
+    cum_total = 0.0
+    labor_grand = 0.0
+    odc_grand = 0.0
+
+    for idx in range(yrs):
+        label = "Base Year" if idx == 0 else f"Option Year {idx}"
+        factor = (1.0 + esc) ** idx
+        yr_labor = round(base_labor * factor, 2)
+        yr_odc = round(base_odc * factor, 2)
+        yr_total = round(yr_labor + yr_odc, 2)
+        cum_total = round(cum_total + yr_total, 2)
+        labor_grand = round(labor_grand + yr_labor, 2)
+        odc_grand = round(odc_grand + yr_odc, 2)
+        rows.append(
+            {
+                "period": label,
+                "escalation_factor": round(factor, 4),
+                "labor_cost": yr_labor,
+                "odc_travel_cost": yr_odc,
+                "period_total": yr_total,
+                "cumulative_total": cum_total,
+            }
+        )
+
+    return pd.DataFrame(rows), {
+        "labor_grand_total": labor_grand,
+        "odc_grand_total": odc_grand,
+        "grand_total": cum_total,
+        "years": float(yrs),
+    }

@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import os
 import re
+import zipfile
 from typing import Any
+from xml.etree import ElementTree as ET
 
 import pandas as pd
 from pypdf import PdfReader
@@ -143,10 +145,10 @@ def extract_text_from_upload(file_bytes: bytes, filename: str) -> dict[str, Any]
     size_bytes = len(file_bytes)
     ext = os.path.splitext(filename.lower())[1]
 
-    if ext not in {".pdf", ".txt"}:
+    if ext not in {".pdf", ".docx", ".txt"}:
         return {
             "text": "",
-            "error": f"Unsupported file type '{ext}'. Upload a .pdf or .txt solicitation.",
+            "error": f"Unsupported file type '{ext}'. Upload a .pdf, .docx, or .txt solicitation.",
             "page_count": 0,
             "text_pages": 0,
             "empty_pages": [],
@@ -183,6 +185,92 @@ def extract_text_from_upload(file_bytes: bytes, filename: str) -> dict[str, Any]
             "truncated_pages": 0,
             "size_bytes": size_bytes,
         }
+
+    if ext == ".docx":
+        try:
+            with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+                if "word/document.xml" not in zf.namelist():
+                    return {
+                        "text": "",
+                        "error": "Invalid .docx package (missing word/document.xml).",
+                        "page_count": 0,
+                        "text_pages": 0,
+                        "empty_pages": [],
+                        "is_scanned_warning": False,
+                        "truncated_pages": 0,
+                        "size_bytes": size_bytes,
+                    }
+                info = zf.getinfo("word/document.xml")
+                if info.file_size > 25 * 1024 * 1024:
+                    return {
+                        "text": "",
+                        "error": "Expanded Word XML exceeds 25 MB safety limit.",
+                        "page_count": 0,
+                        "text_pages": 0,
+                        "empty_pages": [],
+                        "is_scanned_warning": False,
+                        "truncated_pages": 0,
+                        "size_bytes": size_bytes,
+                    }
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            extracted_lines: list[str] = []
+            # Walk body elements preserving paragraphs and table rows cleanly
+            body = root.find(f"{w_ns}body")
+            if body is not None:
+                for child in body:
+                    if child.tag == f"{w_ns}p":
+                        p_txt = "".join(t.text or "" for t in child.iter(f"{w_ns}t")).strip()
+                        if p_txt:
+                            extracted_lines.append(p_txt)
+                    elif child.tag == f"{w_ns}tbl":
+                        for tr in child.findall(f"{w_ns}tr"):
+                            cells = [
+                                "".join(t.text or "" for t in tc.iter(f"{w_ns}t")).strip()
+                                for tc in tr.findall(f"{w_ns}tc")
+                            ]
+                            row_line = " | ".join(c for c in cells if c)
+                            if row_line:
+                                extracted_lines.append(row_line)
+            # Chunk into synthetic pages (~40 lines/page) for deterministic citations
+            if not extracted_lines:
+                return {
+                    "text": "",
+                    "error": "Uploaded .docx file contains no readable text.",
+                    "page_count": 0,
+                    "text_pages": 0,
+                    "empty_pages": [],
+                    "is_scanned_warning": False,
+                    "truncated_pages": 0,
+                    "size_bytes": size_bytes,
+                }
+            chunk_size = 40
+            blocks = []
+            for p_idx in range(0, len(extracted_lines), chunk_size):
+                p_num = (p_idx // chunk_size) + 1
+                blocks.append(f"--- PAGE {p_num} ---\n" + "\n".join(extracted_lines[p_idx : p_idx + chunk_size]))
+            return {
+                "text": "\n".join(blocks),
+                "error": None,
+                "page_count": len(blocks),
+                "text_pages": len(blocks),
+                "empty_pages": [],
+                "is_scanned_warning": False,
+                "truncated_pages": 0,
+                "size_bytes": size_bytes,
+            }
+        except (zipfile.BadZipFile, ET.ParseError, KeyError) as exc:
+            return {
+                "text": "",
+                "error": f"Could not parse .docx archive ({exc}). Save as modern .docx or PDF and retry.",
+                "page_count": 0,
+                "text_pages": 0,
+                "empty_pages": [],
+                "is_scanned_warning": False,
+                "truncated_pages": 0,
+                "size_bytes": size_bytes,
+            }
 
     # PDF parsing with strict page ceiling and scanned-page detection
     try:
@@ -398,4 +486,146 @@ def shred_rfp_text(raw_text: str) -> dict[str, Any]:
         "clearance_hits": clearance_hits,
         "total_requirements": len(matrix_df),
         "high_risk_count": int((matrix_df["risk_level"] == "High").sum()) if not matrix_df.empty else 0,
+    }
+
+
+def generate_co_questions_from_requirements(
+    compliance_df: pd.DataFrame,
+    opp_title: str = "",
+    notice_id: str = "",
+) -> pd.DataFrame:
+    """Deterministically generate formal Contracting Officer (CO) Q&As from shredded compliance items."""
+    columns = ["q_num", "rfp_section", "source_citation", "rfp_excerpt", "question_text", "shaping_goal"]
+    if compliance_df is None or compliance_df.empty:
+        return pd.DataFrame(columns=columns)
+
+    qa_rows: list[dict[str, str]] = []
+    q_idx = 1
+
+    rules: list[tuple[str, str, str]] = [
+        (
+            r"clearance|ts/sci|secret|facility clearance|fcl|dd\s*254",
+            "Will the Government accept active facility/personnel clearances held by a Prime or JV/Subcontractor team member at proposal submission, or must all proposed key personnel hold active clearances on Day 1 of award?",
+            "Broaden eligibility & protect teaming clearance posture",
+        ),
+        (
+            r"page\s*limit|pages|font|times new roman|calibri",
+            "Please confirm whether cover pages, tables of contents, compliance matrices, resumes, and past performance questionnaires are excluded from the stated Volume page limit.",
+            "Maximize technical content space & prevent accidental non-compliance",
+        ),
+        (
+            r"transition|day\s*1|within\s+\d+\s+calendar\s+days|surge",
+            "Can the Government clarify the incumbent transition-in duration and confirm whether Government Furnished Equipment (GFE) and network credentials will be provisioned prior to full SLA enforcement?",
+            "De-risk Day-1 SLA liability & level playing field vs. incumbent",
+        ),
+        (
+            r"52\.219-14|limitations on subcontracting|set-aside|similarly situated",
+            "Please confirm that work performed by certified Similarly Situated Entities (SSEs) counts toward the Prime Contractor's 50% performance threshold under FAR 52.219-14.",
+            "Validate teaming workshare flexibility under SBA SSE rules",
+        ),
+        (
+            r"past performance|cpars|recency|similar scope",
+            "Will the Government allow small business offerors to submit relevant past performance performed as a major subcontractor or by proposed key teaming partners/JV members?",
+            "Unlock teaming past-performance credit for small prime",
+        ),
+        (
+            r"fedramp|cmmc|nist|800-171|252\.204-7012|ato|cato",
+            "Please clarify whether compliance with cited cybersecurity/FedRAMP controls is evaluated as a pass/fail gate at proposal submission or verified during post-award transition prior to Authority to Operate (ATO).",
+            "Clarify cyber compliance gate timing & reduce bid risk",
+        ),
+        (
+            r"tbd|to be determined|as directed|as required|estimated|approximately",
+            "Could the Government provide historical workload volumes or baseline staffing/ticket counts so offerors can develop realistic, apples-to-apples Firm-Fixed-Price / Labor-Hour estimates?",
+            "Force incumbent-known workload data into public Q&A record",
+        ),
+    ]
+
+    used_rules: set[int] = set()
+    for _, row in compliance_df.iterrows():
+        req_text = str(row.get("requirement_text") or "").strip()
+        sec = str(row.get("section") or "Section C / PWS").strip()
+        cit = str(row.get("source_citation") or row.get("req_id") or "").strip()
+        if not req_text:
+            continue
+        for r_idx, (pattern, q_template, goal) in enumerate(rules):
+            if r_idx in used_rules:
+                continue
+            if re.search(pattern, req_text, re.IGNORECASE):
+                used_rules.add(r_idx)
+                qa_rows.append(
+                    {
+                        "q_num": f"Q-{q_idx:02d}",
+                        "rfp_section": sec,
+                        "source_citation": cit,
+                        "rfp_excerpt": req_text[:180] + ("..." if len(req_text) > 180 else ""),
+                        "question_text": q_template,
+                        "shaping_goal": goal,
+                    }
+                )
+                q_idx += 1
+                break
+
+    # Ensure at least 2 high-value general capture shaping questions if matrix was sparse
+    if len(qa_rows) < 2:
+        qa_rows.append(
+            {
+                "q_num": f"Q-{q_idx:02d}",
+                "rfp_section": "Section L / General",
+                "source_citation": notice_id or "Solicitation",
+                "rfp_excerpt": f"General acquisition clarity for {opp_title[:120] or 'target solicitation'}",
+                "question_text": "Can the Government confirm the anticipated contract award date, period of performance start date, and whether an incumbent currently performs this requirement?",
+                "shaping_goal": "Confirm timeline & incumbent status on the public record",
+            }
+        )
+
+    return pd.DataFrame(qa_rows, columns=columns)
+
+
+def diff_solicitation_amendments(base_text: str, amendment_text: str) -> dict[str, Any]:
+    """Deterministically compare a Base RFP against an Amendment (0001/0002) for requirement & clause deltas."""
+    base_res = shred_rfp_text(base_text or "")
+    amend_res = shred_rfp_text(amendment_text or "")
+
+    def _norm(s: str) -> str:
+        return re.sub(r"\s+", " ", s.strip().lower())
+
+    base_reqs = {
+        _norm(str(r["requirement_text"])): dict(r)
+        for _, r in base_res["matrix_df"].iterrows()
+    } if not base_res["matrix_df"].empty else {}
+    amend_reqs = {
+        _norm(str(r["requirement_text"])): dict(r)
+        for _, r in amend_res["matrix_df"].iterrows()
+    } if not amend_res["matrix_df"].empty else {}
+
+    added_reqs = [v for k, v in amend_reqs.items() if k not in base_reqs]
+    removed_reqs = [v for k, v in base_reqs.items() if k not in amend_reqs]
+
+    base_clauses = set(base_res["clauses_df"]["clause"].tolist()) if not base_res["clauses_df"].empty else set()
+    amend_clauses = set(amend_res["clauses_df"]["clause"].tolist()) if not amend_res["clauses_df"].empty else set()
+
+    added_clauses = sorted(amend_clauses - base_clauses)
+    removed_clauses = sorted(base_clauses - amend_clauses)
+
+    # Detect page-limit or date changes explicitly
+    date_pat = re.compile(
+        r"\b(?:\d{4}-\d{2}-\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4})\b",
+        re.IGNORECASE,
+    )
+    base_dates = sorted(set(date_pat.findall(base_text or "")))
+    amend_dates = sorted(set(date_pat.findall(amendment_text or "")))
+    added_dates = [d for d in amend_dates if d not in base_dates]
+    removed_dates = [d for d in base_dates if d not in amend_dates]
+
+    return {
+        "added_reqs_df": pd.DataFrame(added_reqs),
+        "removed_reqs_df": pd.DataFrame(removed_reqs),
+        "added_clauses": added_clauses,
+        "removed_clauses": removed_clauses,
+        "added_dates": added_dates,
+        "removed_dates": removed_dates,
+        "base_page_limits": base_res["page_limits"],
+        "amend_page_limits": amend_res["page_limits"],
+        "base_count": len(base_reqs),
+        "amend_count": len(amend_reqs),
     }

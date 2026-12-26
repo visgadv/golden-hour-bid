@@ -923,6 +923,98 @@ class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
         self.assertFalse(at.exception, str(at.exception))
         self.assertEqual(at.session_state["ghb_theme_mode"], "light")
 
+    # -----------------------------------------------------------------------
+    # 15. GSA CALC+ Benchmarks, Multi-Year BOE, DOCX Shred, CO Q&A, Diff & 1-Page CapStmt
+    # -----------------------------------------------------------------------
+    def test_calc_benchmarks_multiyear_docx_shred_qa_diff_and_capability_statement(self) -> None:
+        import zipfile
+        from core import db, docx_export, govcon_apis, proposal_engine, rfp_shredder, scoring
+
+        # 1. GSA CALC+ API parser (mocked OpenSearch hits envelope)
+        mock_calc = MagicMock()
+        mock_calc.raise_for_status.return_value = None
+        mock_calc.json.return_value = {
+            "hits": {
+                "hits": [
+                    {"_source": {"labor_category": "Senior Cloud Architect", "vendor_name": "Alpha", "current_price": 150.0, "min_years_experience": 8, "education_level": "BA", "business_size": "s"}},
+                    {"_source": {"labor_category": "Senior Cloud Architect", "vendor_name": "Beta", "current_price": 180.0, "min_years_experience": 10, "education_level": "MA", "business_size": "s"}},
+                    {"_source": {"labor_category": "Senior Cloud Architect", "vendor_name": "Gamma", "current_price": 210.0, "min_years_experience": 12, "education_level": "MA", "business_size": "o"}},
+                ]
+            }
+        }
+        with patch("core.govcon_apis.requests.get", return_value=mock_calc):
+            csum, crows, cerr = govcon_apis.fetch_gsa_calc_labor_rates("Senior Cloud Architect", min_experience=5, business_size="Small Business")
+        self.assertIsNone(cerr)
+        self.assertEqual(csum["min_rate"], 150.0)
+        self.assertEqual(csum["median_rate"], 180.0)
+        self.assertEqual(csum["max_rate"], 210.0)
+        self.assertEqual(len(crows), 3)
+
+        # 2. Multi-Year Base + Option Schedule with ODCs/Travel
+        sched_df, sched_tot = scoring.build_multiyear_pricing_schedule(
+            1_000_000.0, period_years=5, escalation_rate=0.03, annual_odc_travel=50_000.0
+        )
+        self.assertEqual(len(sched_df), 5)
+        self.assertEqual(sched_df.iloc[0]["period"], "Base Year")
+        self.assertEqual(sched_df.iloc[4]["period"], "Option Year 4")
+        self.assertGreater(sched_tot["grand_total"], 5_250_000.0)
+
+        # 3. Native .docx RFP extraction + CO Q&A generation + .docx Q&A export + Amendment Diff
+        company = db.get_company_profile("default")
+        opp = db.load_opportunities_df("default").iloc[0].to_dict()
+        pp_df = db.load_past_performance_df("default")
+        sample_base_text = (
+            "SECTION C — PWS\n"
+            "C.1 The contractor shall maintain FedRAMP Moderate authorization and 99.9% uptime.\n"
+            "C.2 All key personnel must hold an active Secret clearance by Day 1.\n"
+            "SECTION L — INSTRUCTIONS\n"
+            "L.1 Proposals shall not exceed 25 pages in 12-point Times New Roman.\n"
+            "FAR 52.219-14 applies to this solicitation. Due 2026-06-01.\n"
+        )
+        sample_amend_text = (
+            "SECTION C — PWS\n"
+            "C.1 The contractor shall maintain FedRAMP Moderate authorization and 99.9% uptime.\n"
+            "C.3 The contractor shall provide 24x7x365 SOC triage within 15 minutes.\n"
+            "SECTION L — INSTRUCTIONS\n"
+            "L.1 Proposals shall not exceed 30 pages in 12-point Times New Roman.\n"
+            "FAR 52.219-14 and DFARS 252.204-7012 apply. Extended due date 2026-06-15.\n"
+        )
+        # Wrap sample_base_text inside a valid .docx using our OOXML builder and extract it back!
+        sample_docx = docx_export.build_proposal_docx_bytes(
+            company, opp, pp_df, pd.DataFrame(), [], sample_base_text, section_name="PWS", workspace_id="default"
+        )
+        parsed = rfp_shredder.extract_text_from_upload(sample_docx, "Solicitation_PWS.docx")
+        self.assertIsNone(parsed["error"])
+        self.assertIn("FedRAMP Moderate", parsed["text"])
+
+        shred = rfp_shredder.shred_rfp_text(parsed["text"])
+        qa_df = rfp_shredder.generate_co_questions_from_requirements(shred["matrix_df"], opp["title"], opp["notice_id"])
+        self.assertGreaterEqual(len(qa_df), 2)
+        qa_docx = docx_export.build_co_questions_docx_bytes(company, opp, qa_df, workspace_id="default", audit_id="AUD-QA1")
+        with zipfile.ZipFile(io.BytesIO(qa_docx)) as zf:
+            xml_str = zf.read("word/document.xml").decode("utf-8")
+            self.assertIn("Solicitation Questions", xml_str)
+
+        diff = rfp_shredder.diff_solicitation_amendments(sample_base_text, sample_amend_text)
+        self.assertGreaterEqual(len(diff["added_reqs_df"]), 1)
+        self.assertTrue(any("252.204-7012" in c for c in diff["added_clauses"]))
+        self.assertIn("2026-06-15", diff["added_dates"])
+
+        # 4. 1-Page Tailored Capability Statement PDF + Sources Sought Market Research Section
+        cap_pdf = proposal_engine.build_one_page_capability_statement_pdf(
+            company, opp, pp_df, workspace_id="default", audit_id="AUD-CAP1"
+        )
+        cap_reader = PdfReader(io.BytesIO(cap_pdf))
+        self.assertEqual(len(cap_reader.pages), 1)
+        cap_text = cap_reader.pages[0].extract_text() or ""
+        self.assertIn("CAPABILITY STATEMENT", cap_text)
+        self.assertIn("CORPORATE SNAPSHOT", cap_text)
+
+        rfi_md = proposal_engine.generate_section_draft(
+            "Sources Sought / RFI Capability Response", company, opp, pp_df, shred["matrix_df"], ["Theme 1"]
+        )
+        self.assertIn("Market Research Questionnaire Responses", rfi_md)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -511,13 +511,13 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                 </div>
                 <div class="ghb-feature-card">
                     <div class="ghb-feature-kicker">02 · Gate Review &amp; PTW</div>
-                    <div class="ghb-feature-title">Bid/No-Bid &amp; Wrap-Rate BOE</div>
-                    <div class="ghb-feature-desc">Weighted 8-factor PWin scorecard, incumbent spend trends, DCAA-style Fringe/Overhead/G&amp;A wrap-rate pricing, and 1-click Executive Capture Gate Brief PDFs.</div>
+                    <div class="ghb-feature-title">Bid/No-Bid, Wrap-Rate BOE &amp; GSA CALC+</div>
+                    <div class="ghb-feature-desc">Weighted 8-factor PWin scorecard, live GSA CALC+ federal hourly rate benchmarks, Base + 4 Option Year escalation with ODCs, and 1-click Executive Capture Gate Brief PDFs.</div>
                 </div>
                 <div class="ghb-feature-card">
                     <div class="ghb-feature-kicker">03 · Compliance Matrix</div>
-                    <div class="ghb-feature-title">Deterministic RFP Shredder</div>
-                    <div class="ghb-feature-desc">Shreds PDFs (including scanned RFPs via Vision OCR) into Section C, L, and M requirements with exact page citations and automatic FAR/DFARS risk flags.</div>
+                    <div class="ghb-feature-title">RFP Shredder, CO Q&amp;A &amp; Amendment Diff</div>
+                    <div class="ghb-feature-desc">Shreds PDF, Word <code>.docx</code>, and scanned RFPs into Section C/L/M citations, auto-drafts formal Contracting Officer Q&amp;As (<code>.docx</code>), and diffs Amendment 0001/0002 changes.</div>
                 </div>
                 <div class="ghb-feature-card">
                     <div class="ghb-feature-kicker">04 · Set-Aside Strategy</div>
@@ -526,8 +526,8 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                 </div>
                 <div class="ghb-feature-card">
                     <div class="ghb-feature-kicker">05 · Proposal Execution</div>
-                    <div class="ghb-feature-title">Proposal Studio &amp; Red-Team AI</div>
-                    <div class="ghb-feature-desc">Links CPARS past performance &amp; Feature-Benefit-Proof win themes, grades drafts against Shipley &amp; Section M rubrics, and exports watermarked <code>.docx</code> &amp; PDF packages.</div>
+                    <div class="ghb-feature-title">Proposal Studio, 1-Pager &amp; Red-Team AI</div>
+                    <div class="ghb-feature-desc">1-click agency-tailored Federal Capability Statement PDFs, Sources Sought RFI responses, Shipley Section M grading, and watermarked <code>.docx</code>/PDF proposal packages.</div>
                 </div>
                 <div class="ghb-feature-card">
                     <div class="ghb-feature-kicker">06 · Governance</div>

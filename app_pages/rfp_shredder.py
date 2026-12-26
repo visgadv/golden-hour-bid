@@ -6,15 +6,19 @@ import pandas as pd
 import streamlit as st
 
 from core import ai_engine, db
+from core.docx_export import build_co_questions_docx_bytes
 from core.rfp_shredder import (
     MAX_PDF_PAGES,
     MAX_UPLOAD_MB,
     SAMPLE_RFPS,
+    diff_solicitation_amendments,
     extract_text_from_upload,
+    generate_co_questions_from_requirements,
     shred_rfp_text,
 )
 from core.ui_helpers import (
     active_workspace_id,
+    cached_company_profile,
     card_header,
     guard_writable,
     is_read_only_demo,
@@ -40,7 +44,7 @@ with st.container(border=True):
     )
     ingest_mode = st.segmented_control(
         "Input source",
-        ["Load sample federal RFP", "Upload PDF or TXT file", "Paste solicitation text"],
+        ["Load sample federal RFP", "Upload PDF, DOCX, or TXT", "Paste solicitation text"],
         default="Load sample federal RFP",
         selection_mode="single",
         key="shredder_ingest_mode",
@@ -57,10 +61,10 @@ with st.container(border=True):
         raw_text = SAMPLE_RFPS[sample_name]
         with st.expander("Preview sample solicitation text", expanded=False):
             st.code(raw_text.strip(), language="text")
-    elif ingest_mode == "Upload PDF or TXT file":
+    elif ingest_mode == "Upload PDF, DOCX, or TXT":
         uploaded = st.file_uploader(
-            f"Upload RFP, PWS, or RFI document (PDF or TXT, max {MAX_UPLOAD_MB} MB)",
-            type=["pdf", "txt"],
+            f"Upload RFP, PWS, or RFI document (PDF, DOCX, or TXT, max {MAX_UPLOAD_MB} MB)",
+            type=["pdf", "docx", "txt"],
             key="shredder_file_uploader",
         )
         if uploaded is not None:
@@ -334,3 +338,139 @@ else:
                 height=340,
                 alt="Donut chart showing compliance requirements broken down by proposal review status",
             )
+
+# --- Tactical Capture Tools: Contracting Officer Q&A Builder & Amendment Diff ---
+st.space("small")
+tactical_tabs = st.tabs(["Contracting Officer Q&A Builder", "Solicitation Amendment Diff (0001 / 0002)"])
+
+with tactical_tabs[0]:
+    with st.container(border=True):
+        company_prof = cached_company_profile(ws_id)
+        qa_key = f"co_qa_df_{ws_id}_{opp_id}"
+        qa_ctrl = card_header(
+            "Formal Contracting Officer (CO) Q&A Submittal Builder",
+            "Auto-detects ambiguous requirements, clearance gates, and page-limit traps so you can shape the solicitation before Q&A closes.",
+        )
+        if st.button(
+            "Auto-generate CO questions from matrix",
+            type="primary",
+            icon=":material/quiz:",
+            key=f"gen_co_qa_{opp_id}",
+            disabled=matrix_df.empty,
+        ):
+            st.session_state[qa_key] = generate_co_questions_from_requirements(
+                matrix_df, opp_title=str(opp.get("title", "")), notice_id=str(opp.get("notice_id", ""))
+            )
+            st.toast("Generated formal Contracting Officer Q&A list.")
+
+        if qa_key not in st.session_state:
+            st.session_state[qa_key] = generate_co_questions_from_requirements(
+                matrix_df, opp_title=str(opp.get("title", "")), notice_id=str(opp.get("notice_id", ""))
+            )
+
+        qa_df_current = st.session_state[qa_key]
+        edited_qa = st.data_editor(
+            qa_df_current,
+            key=f"co_qa_editor_{opp_id}",
+            num_rows="dynamic",
+            disabled=is_read_only_demo(),
+            column_config={
+                "q_num": st.column_config.TextColumn("Q#", width="small"),
+                "rfp_section": st.column_config.TextColumn("RFP Section", width="small"),
+                "source_citation": st.column_config.TextColumn("Ref / Page", width="small"),
+                "rfp_excerpt": st.column_config.TextColumn("Solicitation Excerpt", width="medium"),
+                "question_text": st.column_config.TextColumn("Formal Question to CO", width="large"),
+                "shaping_goal": st.column_config.TextColumn("Capture Shaping Goal", width="medium"),
+            },
+            hide_index=True,
+            alt="Editable Contracting Officer solicitation Q&A submittal table",
+        )
+
+        def _export_qa_csv() -> bytes:
+            data = edited_qa.to_csv(index=False).encode("utf-8")
+            db.log_audit_event(
+                ws_id,
+                "export_co_qa_csv",
+                "compliance_matrix",
+                str(opp_id),
+                artifact_bytes=data,
+                metadata={"notice_id": opp["notice_id"], "questions": len(edited_qa)},
+            )
+            return data
+
+        def _export_qa_docx() -> bytes:
+            audit_rec = db.log_audit_event(
+                ws_id,
+                "export_co_qa_docx",
+                "compliance_matrix",
+                str(opp_id),
+                metadata={"notice_id": opp["notice_id"], "questions": len(edited_qa)},
+            )
+            return build_co_questions_docx_bytes(
+                company_prof,
+                opp,
+                edited_qa,
+                workspace_id=ws_id,
+                audit_id=audit_rec["audit_id"],
+            )
+
+        with st.container(horizontal=True):
+            st.download_button(
+                "Export Formal Q&A (.docx)",
+                data=_export_qa_docx,
+                file_name=f"{opp['notice_id']}_CO_Questions.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                icon=":material/article:",
+                key=f"dl_qa_docx_{opp_id}",
+            )
+            st.download_button(
+                "Export Q&A Sheet (.csv)",
+                data=_export_qa_csv,
+                file_name=f"{opp['notice_id']}_CO_Questions.csv",
+                mime="text/csv",
+                icon=":material/download:",
+                key=f"dl_qa_csv_{opp_id}",
+            )
+
+with tactical_tabs[1]:
+    with st.container(border=True):
+        card_header(
+            "Solicitation Amendment Diff Engine",
+            "Compare Base RFP against Amendment 0001 / 0002 to catch added requirements, removed clauses, and shifted deadlines instantly.",
+        )
+        dc1, dc2 = st.columns(2)
+        base_up = dc1.file_uploader("Upload Base RFP (PDF/DOCX/TXT)", type=["pdf", "docx", "txt"], key=f"diff_base_up_{opp_id}")
+        amend_up = dc2.file_uploader("Upload Amendment (PDF/DOCX/TXT)", type=["pdf", "docx", "txt"], key=f"diff_amend_up_{opp_id}")
+        base_txt_in = dc1.text_area("Or paste Base RFP text", height=130, key=f"diff_base_txt_{opp_id}")
+        amend_txt_in = dc2.text_area("Or paste Amendment text", height=130, key=f"diff_amend_txt_{opp_id}")
+
+        if st.button("Compare Base vs. Amendment", type="primary", icon=":material/difference:", key=f"run_diff_{opp_id}"):
+            b_text = extract_text_from_upload(base_up.getvalue(), base_up.name)["text"] if base_up else base_txt_in
+            a_text = extract_text_from_upload(amend_up.getvalue(), amend_up.name)["text"] if amend_up else amend_txt_in
+            if not b_text.strip() or not a_text.strip():
+                st.warning("Supply both Base RFP text/file and Amendment text/file to run a diff.", title="Inputs required")
+            else:
+                st.session_state[f"amend_diff_res_{ws_id}_{opp_id}"] = diff_solicitation_amendments(b_text, a_text)
+
+        diff_res = st.session_state.get(f"amend_diff_res_{ws_id}_{opp_id}")
+        if diff_res:
+            dm1, dm2, dm3, dm4 = st.columns(4)
+            dm1.metric("Added Requirements", str(len(diff_res["added_reqs_df"])), f"Total now: {diff_res['amend_count']}", border=True, height="stretch")
+            dm2.metric("Removed Requirements", str(len(diff_res["removed_reqs_df"])), f"Base had: {diff_res['base_count']}", border=True, height="stretch")
+            dm3.metric("New FAR/DFARS Clauses", str(len(diff_res["added_clauses"])), ", ".join(diff_res["added_clauses"][:2]) or "None", border=True, height="stretch")
+            dm4.metric("New Dates Detected", str(len(diff_res["added_dates"])), ", ".join(diff_res["added_dates"][:2]) or "None", border=True, height="stretch")
+
+            if not diff_res["added_reqs_df"].empty:
+                st.markdown("**Added Mandatory Requirements in Amendment**")
+                st.dataframe(
+                    diff_res["added_reqs_df"][["req_id", "section", "risk_level", "requirement_text", "source_citation"]],
+                    hide_index=True,
+                    alt="New mandatory requirements added in the solicitation amendment",
+                )
+            if not diff_res["removed_reqs_df"].empty:
+                st.markdown("**Removed / Modified Requirements from Base RFP**")
+                st.dataframe(
+                    diff_res["removed_reqs_df"][["req_id", "section", "risk_level", "requirement_text"]],
+                    hide_index=True,
+                    alt="Base RFP requirements removed or rewritten in the solicitation amendment",
+                )

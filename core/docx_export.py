@@ -453,3 +453,56 @@ def build_teaming_doc_docx_bytes(
         footer_text=f"Golden Hour Bid  |  SHA-256: {digest}{audit_suffix}  |  Generated {date.today().isoformat()}",
         title=f"{sol_id} — {title}",
     )
+
+
+def build_co_questions_docx_bytes(
+    company: dict[str, Any],
+    opp: dict[str, Any],
+    qa_df: pd.DataFrame,
+    *,
+    workspace_id: str = "default",
+    audit_id: str = "",
+) -> bytes:
+    """Export a formal Contracting Officer (CO) Solicitation Q&A submittal as editable Word (.docx)."""
+    sol_id = str(opp.get("notice_id") or "SOLICITATION")
+    blocks = [
+        _h1(f"Solicitation Questions & Clarifications — {sol_id}"),
+        _p(
+            f"Submitted by: {company.get('company_name', 'Offeror')} (UEI: {company.get('uei', 'N/A')})  |  "
+            f"Agency: {opp.get('agency', '')}  |  Date: {date.today().isoformat()}",
+            italic=True,
+            color_hex="5E5670",
+        ),
+        _p(
+            f"Subject: Formal Industry Questions for {opp.get('title', 'Federal Solicitation')} ({sol_id}). "
+            "Offeror respectfully submits the following questions for Contracting Officer clarification.",
+            shading_hex="FBF6EA",
+            border_left_hex="C9962F",
+            space_after=140,
+        ),
+    ]
+
+    rows: list[list[str]] = []
+    if qa_df is not None and not qa_df.empty:
+        for _, r in qa_df.iterrows():
+            rows.append(
+                [
+                    str(r.get("q_num", "")),
+                    f"{r.get('rfp_section', '')} ({r.get('source_citation', '')})",
+                    str(r.get("rfp_excerpt", ""))[:160],
+                    str(r.get("question_text", "")),
+                ]
+            )
+    else:
+        rows.append(["Q-01", "General", "N/A", "No questions entered."])
+
+    blocks.append(_table(["Q#", "RFP Reference", "Solicitation Excerpt", "Question to Contracting Officer"], rows))
+
+    digest = hashlib.sha256(f"{workspace_id}|{sol_id}|{len(rows)}".encode("utf-8")).hexdigest()[:16]
+    audit_suffix = f" | Audit: {audit_id}" if audit_id else ""
+    return _assemble_docx(
+        blocks,
+        header_text=f"SOLICITATION Q&A SUBMITTAL  |  {sol_id}  |  {company.get('company_name', '')}",
+        footer_text=f"Golden Hour Bid  |  SHA-256: {digest}{audit_suffix}  |  Generated {date.today().isoformat()}",
+        title=f"{sol_id} — Contracting Officer Q&A Submittal",
+    )
