@@ -8,7 +8,7 @@ from typing import Any
 
 import streamlit as st
 
-from core import auth, billing, compliance_legal, db
+from core import alerts, auth, billing, compliance_legal, db
 from core.theme import THEME_STATIC_URL, apply_golden_hour_bid_theme, get_active_theme_mode
 from core.visk_assets import load_visk_avatar_data_uri
 
@@ -375,6 +375,15 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                                 },
                                 actor="public_landing",
                             )
+                            alerts.notify_owner_email(
+                                f"[GHB Demo Lead] {dr_company.strip() or dr_email.strip()} (NAICS {dr_naics.strip() or 'N/A'})",
+                                f"New 10-Min Demo Request on goldenhourbid.com:\n\n"
+                                f"Name: {dr_name.strip()}\n"
+                                f"Email: {dr_email.strip()}\n"
+                                f"Company: {dr_company.strip()}\n"
+                                f"Primary NAICS: {dr_naics.strip()}\n"
+                                f"Notes: {dr_note.strip()}",
+                            )
                             st.success("Demo request received! We'll send your 10-minute calendar invite shortly.")
     with cta_c2:
         if db.is_demo_mode_allowed():
@@ -391,10 +400,10 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                 st.session_state.pop("selected_opp_id", None)
                 st.rerun()
         else:
-            st.caption("Launch a free 14-day isolated workspace on the right — no credit card required.")
+            st.caption(f"Launch a free {billing.get_trial_days()}-day isolated workspace on the right.")
     with cta_c3:
         st.caption(
-            "**14-Day Free Trial · 3 Seats · Zero Lock-In**  \n"
+            f"**{billing.get_trial_days()}-Day Free Trial · Auto-Bills via Stripe or Cancel Anytime**  \n"
             "Capture Growth **\\$1,495/mo** · Enterprise **\\$2,995/mo**"
         )
 
@@ -449,17 +458,18 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                     title="Access keys required in production",
                 )
             else:
+                trial_days = billing.get_trial_days()
                 signup_enabled = auth.is_self_serve_signup_enabled()
                 tab_labels: list[str] = []
                 if signup_enabled:
-                    tab_labels.append("Start 14-Day Trial")
+                    tab_labels.append(f"Start {trial_days}-Day Trial")
                 tab_labels.extend(["Team Sign In", "Workspace Key"])
                 gate_tabs = st.tabs(tab_labels)
 
                 tab_idx = 0
                 if signup_enabled:
                     with gate_tabs[tab_idx]:
-                        st.caption("No credit card required · Includes 3 seats & 10 starter GovCon opportunities.")
+                        st.caption(f"Includes 3 seats, 10 starter GovCon bids & 15 AI calls/day for {trial_days} days.")
                         with st.form("self_serve_signup_form"):
                             su_company = st.text_input("Company legal name", placeholder="Apex Federal Solutions LLC")
                             su_slug = st.text_input("Workspace ID slug", placeholder="apex-federal")
@@ -474,7 +484,7 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                             su_terms = st.checkbox(
                                 f"I agree to the Golden Hour Bid Terms, Privacy Policy, SLA, and Zero-Training AI Guarantee (v{compliance_legal.CURRENT_TERMS_VERSION})."
                             )
-                            if st.form_submit_button("Launch 14-Day Free Workspace", type="primary", width="stretch"):
+                            if st.form_submit_button(f"Launch {trial_days}-Day Free Workspace", type="primary", width="stretch"):
                                 if not su_terms:
                                     st.error(
                                         "Please accept the Terms, Privacy & Zero-Training AI Guarantee to continue.",
@@ -490,6 +500,13 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                                             su_pw,
                                             terms_version=compliance_legal.CURRENT_TERMS_VERSION,
                                             seed_starter=su_seed,
+                                        )
+                                        alerts.notify_owner_email(
+                                            f"[GHB New Signup] {su_company.strip()} ({new_user['workspace_id']})",
+                                            f"New self-serve {trial_days}-day trial workspace created:\n\n"
+                                            f"Company: {su_company.strip()}\n"
+                                            f"Workspace: {new_user['workspace_id']}\n"
+                                            f"Admin: {su_name.strip()} <{new_user['email']}>",
                                         )
                                         auth.authorize_new_signup_session(new_user)
                                         st.session_state.pop("selected_opp_id", None)
@@ -509,6 +526,34 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                                 st.rerun()
                             else:
                                 st.error(err_em, title="Sign-in failed")
+
+                    with st.expander("Forgot password?", expanded=False):
+                        st.caption("Request an 8-character reset code by email (valid for 15 minutes), or ask your Workspace Admin.")
+                        with st.form("pw_reset_request_form", clear_on_submit=True):
+                            pr_email = st.text_input("Registered work email", placeholder="you@company.com")
+                            if st.form_submit_button("Email reset code", type="secondary", width="stretch"):
+                                code, r_ws, r_name = db.create_password_reset_code(pr_email)
+                                if code:
+                                    ok_mail, _ = alerts.send_transactional_email(
+                                        pr_email.strip(),
+                                        "Golden Hour Bid — Password Reset Code",
+                                        f"Hi {r_name},\n\nYour Golden Hour Bid password reset code for workspace '{r_ws}' is:\n\n"
+                                        f"    {code}\n\nThis code expires in 15 minutes. If you did not request this, ignore this email.",
+                                    )
+                                    if not ok_mail:
+                                        st.info("SMTP email is not yet configured on this server. Ask your Workspace Admin to reset your password in Company Profile → Team Members.")
+                                # Always show neutral confirmation to prevent account enumeration
+                                st.success("If that work email is active and SMTP is configured, a 15-minute reset code has been sent.")
+                        with st.form("pw_reset_confirm_form", clear_on_submit=True):
+                            pc_email = st.text_input("Work email", placeholder="you@company.com", key="pc_email")
+                            pc_code = st.text_input("8-character reset code", placeholder="A1B2C3D4", key="pc_code")
+                            pc_new_pw = st.text_input("New password (min 10 chars)", type="password", key="pc_new_pw")
+                            if st.form_submit_button("Reset password", type="primary", width="stretch"):
+                                ok_r, msg_r = db.consume_password_reset_code(pc_email, pc_code, pc_new_pw)
+                                if ok_r:
+                                    st.success(msg_r)
+                                else:
+                                    st.error(msg_r)
                 tab_idx += 1
 
                 with gate_tabs[tab_idx]:
@@ -613,12 +658,12 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                     <div>
                         <div class="ghb-price-tag">Evaluate Risk-Free</div>
                         <div class="ghb-price-name">{html.escape(trial_p["name"])}</div>
-                        <div class="ghb-price-amt">$0 <span>/ 14 days</span></div>
+                        <div class="ghb-price-amt">$0 <span>/ {billing.get_trial_days()} days</span></div>
                         <ul class="ghb-price-list">
                             <li>Up to {int(trial_p["seat_limit"])} team seats</li>
                             <li>10 pre-loaded sample GovCon bids</li>
-                            <li>Full RFP Shredder &amp; Shipley Grader</li>
-                            <li>No credit card required</li>
+                            <li>15 live AI calls/day + unlimited offline tools</li>
+                            <li>Upgrade to Stripe 7-day auto-trial anytime</li>
                         </ul>
                     </div>
                 </div>

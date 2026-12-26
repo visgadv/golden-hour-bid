@@ -1015,6 +1015,68 @@ class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
         )
         self.assertIn("Market Research Questionnaire Responses", rfi_md)
 
+    # -----------------------------------------------------------------------
+    # 16. Hard Paywall, 7-Day Stripe Auto-Trial, AI Daily Cap, PW Reset & Owner Console
+    # -----------------------------------------------------------------------
+    def test_paywall_seven_day_trial_ai_quota_password_reset_and_owner_leads(self) -> None:
+        from datetime import date, timedelta
+        from core import billing, db
+
+        # 1. Hard paywall logic
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        tomorrow = (date.today() + timedelta(days=5)).isoformat()
+        self.assertFalse(billing.is_workspace_access_locked({"plan_tier": "trial", "status": "trialing", "current_period_end": yesterday}, "default")[0])
+        self.assertFalse(billing.is_workspace_access_locked({"plan_tier": "trial", "status": "trialing", "current_period_end": yesterday}, "demo")[0])
+        self.assertFalse(billing.is_workspace_access_locked({"plan_tier": "trial", "status": "trialing", "current_period_end": tomorrow}, "acme-gov")[0])
+        self.assertTrue(billing.is_workspace_access_locked({"plan_tier": "trial", "status": "trialing", "current_period_end": yesterday}, "acme-gov")[0])
+        self.assertTrue(billing.is_workspace_access_locked({"plan_tier": "growth", "status": "canceled", "current_period_end": tomorrow}, "acme-gov")[0])
+        self.assertTrue(billing.is_workspace_access_locked({"plan_tier": "growth", "status": "past_due", "current_period_end": tomorrow}, "acme-gov")[0])
+
+        # 2. Stripe Checkout includes trial_period_days=7 and payment_method_collection=always on first-time checkout
+        os.environ["STRIPE_SECRET_KEY"] = "sk_test_7day"
+        os.environ["STRIPE_PRICE_GROWTH"] = "price_growth_1495"
+        os.environ["GHB_TRIAL_DAYS"] = "7"
+        mock_co = MagicMock()
+        mock_co.raise_for_status.return_value = None
+        mock_co.json.return_value = {"id": "cs_7day_01", "url": "https://checkout.stripe.com/c/pay/cs_7day_01"}
+        with patch("core.billing.requests.post", return_value=mock_co) as post_mock:
+            url, err = billing.create_checkout_session("trial-ws", "growth", "ceo@trial.gov", include_trial=True)
+        self.assertIsNone(err)
+        self.assertTrue(url and url.startswith("https://checkout.stripe.com/"))
+        sent_form = post_mock.call_args.kwargs["data"]
+        self.assertEqual(sent_form["subscription_data[trial_period_days]"], "7")
+        self.assertEqual(sent_form["payment_method_collection"], "always")
+
+        # 3. Daily AI usage quota enforced per customer workspace
+        ok1, u1, cap1 = db.check_and_record_ai_usage("quota-ws", "red_team", daily_limit=2)
+        ok2, u2, _ = db.check_and_record_ai_usage("quota-ws", "draft", daily_limit=2)
+        ok3, u3, _ = db.check_and_record_ai_usage("quota-ws", "ocr", daily_limit=2)
+        self.assertTrue(ok1 and ok2)
+        self.assertFalse(ok3)
+        self.assertEqual((u1, u2, u3, cap1), (1, 2, 2, 2))
+
+        # 4. Self-serve Password Reset token lifecycle (single-use)
+        db.self_serve_signup_workspace("reset-ws", "Reset Gov LLC", "lead@resetgov.com", "Alex Reset", "InitialPass#2026!", seed_starter=False)
+        code, r_ws, _ = db.create_password_reset_code("lead@resetgov.com")
+        self.assertEqual(r_ws, "reset-ws")
+        self.assertEqual(len(code or ""), 8)
+        ok_bad, _ = db.consume_password_reset_code("lead@resetgov.com", "WRONGCOD", "NewStrongPass#2026!")
+        self.assertFalse(ok_bad)
+        ok_good, _ = db.consume_password_reset_code("lead@resetgov.com", code or "", "NewStrongPass#2026!")
+        self.assertTrue(ok_good)
+        # Replay must fail
+        ok_replay, _ = db.consume_password_reset_code("lead@resetgov.com", code or "", "AnotherPass#2026!")
+        self.assertFalse(ok_replay)
+        # New password works for login!
+        authed = db.authenticate_user_by_email("lead@resetgov.com", "NewStrongPass#2026!")
+        self.assertIsNotNone(authed)
+
+        # 5. Founder console aggregates demo leads & customer tenants
+        db.log_audit_event("default", "demo_booking_requested", "lead", "buyer@prime.com", metadata={"name": "Sam Buyer", "company": "Prime LLC", "naics": "541512"})
+        owner_view = db.list_owner_leads_and_tenants()
+        self.assertTrue(any(r["Email"] == "buyer@prime.com" for r in owner_view["demo_leads"]))
+        self.assertTrue(any(t["workspace_id"] == "reset-ws" for t in owner_view["tenants"]))
+
 
 if __name__ == "__main__":
     unittest.main()

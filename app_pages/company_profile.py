@@ -378,27 +378,32 @@ with col_ops:
             f"Active plan: {plan_info['name']} · Status: {sub.get('status', 'trialing')} · Seats: {active_seats}/{seat_limit}",
             badge_text=plan_info["name"],
         )
-        bm1, bm2, bm3 = st.columns(3)
+        ai_used_today = db.get_ai_usage_today(ws_id)
+        ai_cap_today = billing.get_workspace_ai_daily_limit(ws_id)
+        ai_cap_label = "Unlimited" if ai_cap_today <= 0 else f"{ai_used_today} / {ai_cap_today} today"
+        bm1, bm2, bm3, bm4 = st.columns(4)
         bm1.metric("Monthly tier", f"${plan_info['price_monthly_usd']:,}/mo" if plan_info["price_monthly_usd"] else "Trial", str(sub.get("status", "trialing")), border=True, height="stretch")
         bm2.metric("Active team seats", f"{active_seats} / {seat_limit}", "Enforced automatically", border=True, height="stretch")
         bm3.metric("Renewal / trial end", str(sub.get("current_period_end") or "Active"), f"Retention: {sub.get('data_retention_days', 365)}d", border=True, height="stretch")
+        bm4.metric("Daily AI quota", ai_cap_label, "Offline tools unlimited", border=True, height="stretch")
 
         if auth.can_manage_team() and not is_read_only_demo():
             stripe_ready = billing.is_stripe_configured()
+            t_days = billing.get_trial_days()
             b_email = auth.current_user_email() or st.text_input(
                 "Billing email for Stripe receipt",
                 placeholder="billing@yourcompany.com",
                 key=f"billing_email_{ws_id}",
             )
             with st.container(horizontal=True):
-                if st.button("Upgrade to Growth ($1,495/mo · 5 seats)", type="primary", icon=":material/payments:", key=f"sub_growth_{ws_id}"):
-                    url, err = billing.create_checkout_session(ws_id, "growth", b_email)
+                if st.button(f"Start {t_days}-Day Trial → Growth ($1,495/mo)", type="primary", icon=":material/payments:", key=f"sub_growth_{ws_id}"):
+                    url, err = billing.create_checkout_session(ws_id, "growth", b_email, include_trial=True)
                     if err:
                         st.info(err, title="Stripe Checkout configuration")
                     elif url:
                         st.link_button("Continue to Stripe Checkout (Growth)", url, type="primary")
-                if st.button("Upgrade to Enterprise ($2,995/mo · 25 seats)", type="secondary", icon=":material/workspace_premium:", key=f"sub_ent_{ws_id}"):
-                    url, err = billing.create_checkout_session(ws_id, "enterprise", b_email)
+                if st.button(f"Start {t_days}-Day Trial → Enterprise ($2,995/mo)", type="secondary", icon=":material/workspace_premium:", key=f"sub_ent_{ws_id}"):
+                    url, err = billing.create_checkout_session(ws_id, "enterprise", b_email, include_trial=True)
                     if err:
                         st.info(err, title="Stripe Checkout configuration")
                     elif url:
@@ -409,6 +414,10 @@ with col_ops:
                         st.warning(p_err, title="Billing portal notice")
                     elif p_url:
                         st.link_button("Open Stripe Customer Portal", p_url)
+            st.caption(
+                f"**Auto-Renewal Disclosure:** First-time subscriptions include a {t_days}-day free trial (\\$0 due today). "
+                "Your selected plan bills automatically each month after the trial ends unless canceled anytime in 1 click via the Stripe Billing Portal."
+            )
             if not stripe_ready:
                 st.caption("Configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_GROWTH`, and `STRIPE_PRICE_ENTERPRISE` in Railway Variables to activate live Stripe billing.")
         else:
@@ -493,6 +502,34 @@ with col_ops:
                             st.rerun()
                         except (ValueError, PermissionError) as exc:
                             st.error(str(exc), title="Update blocked")
+
+    if ws_id == "default" and auth.can_manage_team() and not is_read_only_demo():
+        with st.container(border=True):
+            card_header(
+                "Founder Console — Inbound Demo Leads & Customer Tenants",
+                "Visible strictly inside your `default` founder workspace. Set `GHB_OWNER_EMAIL` + SMTP env vars to also get instant email pings.",
+                badge_text="Owner Only",
+            )
+            owner_data = db.list_owner_leads_and_tenants()
+            oc1, oc2 = st.tabs(["Inbound Demo Requests", "Active Customer Workspaces"])
+            with oc1:
+                if owner_data["demo_leads"]:
+                    st.dataframe(
+                        owner_data["demo_leads"],
+                        hide_index=True,
+                        alt="Inbound 10-minute demo booking requests captured from the Golden Hour Bid public storefront",
+                    )
+                else:
+                    st.caption("No inbound demo requests logged yet. Submissions from 'Book a 10-Min Live Demo' will appear here automatically.")
+            with oc2:
+                if owner_data["tenants"]:
+                    st.dataframe(
+                        owner_data["tenants"],
+                        hide_index=True,
+                        alt="All provisioned Golden Hour Bid workspaces with plan tier, subscription status, and active seat counts",
+                    )
+                else:
+                    st.caption("No customer workspaces provisioned yet.")
 
     with st.container(border=True):
         card_header(

@@ -316,11 +316,22 @@ def init_db(default_workspace: str = "default") -> None:
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS password_reset_tokens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace_id TEXT NOT NULL,
+            email TEXT NOT NULL,
+            token_hash TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            used INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_opps_ws ON opportunities(workspace_id);
         CREATE INDEX IF NOT EXISTS idx_partners_ws ON teaming_partners(workspace_id);
         CREATE INDEX IF NOT EXISTS idx_pp_ws ON past_performance(workspace_id);
         CREATE INDEX IF NOT EXISTS idx_audit_ws ON audit_logs(workspace_id, id DESC);
         CREATE INDEX IF NOT EXISTS idx_users_ws ON workspace_users(workspace_id, is_active);
+        CREATE INDEX IF NOT EXISTS idx_pwreset_email ON password_reset_tokens(email, used);
         """
         )
 
@@ -2593,11 +2604,18 @@ def verify_password(plain_password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(actual, expected)
 
 
+def get_default_trial_days() -> int:
+    try:
+        return max(1, min(60, int(os.environ.get("GHB_TRIAL_DAYS", "7").strip() or "7")))
+    except ValueError:
+        return 7
+
+
 def get_workspace_subscription(workspace_id: str) -> dict[str, Any]:
     """Return subscription, seat limit, and retention metadata for workspace_id (auto-provisions trial row)."""
     ws = (workspace_id or "default").strip() or "default"
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    trial_end = (date.today() + timedelta(days=14)).isoformat()
+    trial_end = (date.today() + timedelta(days=get_default_trial_days())).isoformat()
     with db_conn(commit=True) as conn:
         row = conn.execute(
             "SELECT * FROM workspace_subscriptions WHERE workspace_id = ?", (ws,)
@@ -2948,6 +2966,195 @@ def self_serve_signup_workspace(
         actor=f"{user['email']} (admin)",
     )
     return user
+
+
+def create_password_reset_code(email: str) -> tuple[str | None, str | None, str | None]:
+    """Generate a single-use 8-char password reset code (15-min TTL) for an active workspace user.
+
+    Returns (reset_code, workspace_id, full_name) or (None, None, None) if email is unknown/inactive.
+    """
+    import secrets
+
+    clean_email = (email or "").strip().lower()
+    if not clean_email or "@" not in clean_email:
+        return None, None, None
+
+    with db_conn(commit=True) as conn:
+        user = conn.execute(
+            "SELECT id, workspace_id, full_name, is_active FROM workspace_users WHERE email = ?",
+            (clean_email,),
+        ).fetchone()
+        if user is None or not int(user["is_active"]):
+            return None, None, None
+
+        code = secrets.token_hex(4).upper()  # 8-char hex code
+        token_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        expires = (now + timedelta(minutes=15)).isoformat()
+        # Invalidate any prior unused codes for this email
+        conn.execute(
+            "UPDATE password_reset_tokens SET used = 1 WHERE email = ? AND used = 0",
+            (clean_email,),
+        )
+        conn.execute(
+            """
+            INSERT INTO password_reset_tokens (workspace_id, email, token_hash, expires_at, used, created_at)
+            VALUES (?, ?, ?, ?, 0, ?)
+            """,
+            (str(user["workspace_id"]), clean_email, token_hash, expires, now.isoformat()),
+        )
+        log_audit_event(
+            str(user["workspace_id"]),
+            "password_reset_requested",
+            "workspace_user",
+            str(user["id"]),
+            metadata={"email": clean_email},
+            actor="self_serve_reset",
+            _conn=conn,
+        )
+        return code, str(user["workspace_id"]), str(user["full_name"])
+
+
+def consume_password_reset_code(email: str, code: str, new_password: str) -> tuple[bool, str]:
+    """Verify a 15-min single-use reset code and update the user's PBKDF2 password hash."""
+    clean_email = (email or "").strip().lower()
+    clean_code = (code or "").strip().upper()
+    if not clean_email or not clean_code:
+        return False, "Work email and reset code are required."
+    if len(new_password or "") < 10:
+        return False, "New password must be at least 10 characters."
+
+    token_hash = hashlib.sha256(clean_code.encode("utf-8")).hexdigest()
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+    with db_conn(commit=True) as conn:
+        tok = conn.execute(
+            """
+            SELECT id, workspace_id, expires_at, used
+            FROM password_reset_tokens
+            WHERE email = ? AND token_hash = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (clean_email, token_hash),
+        ).fetchone()
+        if tok is None or int(tok["used"]) != 0:
+            return False, "Invalid or already-used reset code."
+        if str(tok["expires_at"]) < now_iso:
+            conn.execute("UPDATE password_reset_tokens SET used = 1 WHERE id = ?", (int(tok["id"]),))
+            return False, "This reset code has expired. Request a new code."
+
+        user = conn.execute(
+            "SELECT id, workspace_id, is_active FROM workspace_users WHERE email = ?",
+            (clean_email,),
+        ).fetchone()
+        if user is None or not int(user["is_active"]):
+            return False, "Account is not active."
+
+        pw_hash = hash_password(new_password)
+        conn.execute("UPDATE workspace_users SET password_hash = ? WHERE id = ?", (pw_hash, int(user["id"])))
+        conn.execute("UPDATE password_reset_tokens SET used = 1 WHERE id = ?", (int(tok["id"]),))
+        log_audit_event(
+            str(user["workspace_id"]),
+            "password_reset_completed",
+            "workspace_user",
+            str(user["id"]),
+            metadata={"email": clean_email},
+            actor=f"{clean_email} (reset)",
+            _conn=conn,
+        )
+        return True, "Password updated. You can now sign in with your new password."
+
+
+def get_ai_usage_today(workspace_id: str) -> int:
+    """Count Gemini AI calls logged today (UTC) for workspace_id."""
+    ws = (workspace_id or "default").strip() or "default"
+    today_prefix = datetime.now(timezone.utc).date().isoformat()
+    with db_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM audit_logs
+            WHERE workspace_id = ?
+              AND action LIKE 'ai_usage_%'
+              AND created_at LIKE ?
+            """,
+            (ws, f"{today_prefix}%"),
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+
+def check_and_record_ai_usage(
+    workspace_id: str,
+    feature_name: str,
+    *,
+    daily_limit: int,
+) -> tuple[bool, int, int]:
+    """Check daily per-workspace AI limit and atomically record 1 unit if within quota.
+
+    Returns (allowed, used_after_or_current, daily_limit).
+    """
+    ws = (workspace_id or "default").strip() or "default"
+    if ws == "default" or daily_limit <= 0:
+        return True, 0, daily_limit
+    used = get_ai_usage_today(ws)
+    if used >= daily_limit:
+        return False, used, daily_limit
+    log_audit_event(
+        ws,
+        f"ai_usage_{feature_name}",
+        "ai_quota",
+        ws,
+        metadata={"feature": feature_name, "daily_limit": daily_limit},
+    )
+    return True, used + 1, daily_limit
+
+
+def list_owner_leads_and_tenants() -> dict[str, list[dict[str, Any]]]:
+    """Founder-only (default workspace) overview of inbound demo requests and all customer tenants."""
+    with db_conn() as conn:
+        lead_rows = conn.execute(
+            """
+            SELECT id, entity_id AS email, metadata_json, created_at
+            FROM audit_logs
+            WHERE action = 'demo_booking_requested'
+            ORDER BY id DESC
+            LIMIT 100
+            """
+        ).fetchall()
+        leads: list[dict[str, Any]] = []
+        for r in lead_rows:
+            try:
+                meta = json.loads(str(r["metadata_json"] or "{}"))
+            except json.JSONDecodeError:
+                meta = {}
+            leads.append(
+                {
+                    "Submitted": str(r["created_at"])[:16].replace("T", " "),
+                    "Name": str(meta.get("name") or ""),
+                    "Email": str(r["email"] or ""),
+                    "Company": str(meta.get("company") or ""),
+                    "NAICS": str(meta.get("naics") or ""),
+                    "Notes": str(meta.get("note") or ""),
+                }
+            )
+
+        sub_rows = conn.execute(
+            """
+            SELECT s.workspace_id,
+                   COALESCE(c.company_name, s.workspace_id) AS company_name,
+                   s.plan_tier,
+                   s.status,
+                   s.seat_limit,
+                   s.current_period_end,
+                   s.stripe_customer_id,
+                   s.updated_at,
+                   (SELECT COUNT(*) FROM workspace_users u WHERE u.workspace_id = s.workspace_id AND u.is_active = 1) AS active_seats
+            FROM workspace_subscriptions s
+            LEFT JOIN company_profile c ON c.workspace_id = s.workspace_id
+            ORDER BY s.updated_at DESC
+            """
+        ).fetchall()
+        tenants = [dict(r) for r in sub_rows]
+    return {"demo_leads": leads, "tenants": tenants}
 
 
 def purge_workspace_data(workspace_id: str) -> dict[str, int]:

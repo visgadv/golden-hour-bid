@@ -12,30 +12,38 @@ from typing import Any
 
 import requests
 
-from core import db
+from core import alerts, db
 
 STRIPE_API_BASE = "https://api.stripe.com/v1"
 
+
+def get_trial_days() -> int:
+    return db.get_default_trial_days()
+
+
 PLAN_CATALOG: dict[str, dict[str, Any]] = {
     "trial": {
-        "name": "14-Day Capture Trial",
+        "name": "7-Day Capture Trial",
         "price_monthly_usd": 0,
         "seat_limit": 3,
         "ai_enabled": True,
-        "description": "Full GovCon capture suite evaluation for up to 3 seats.",
+        "ai_daily_limit": 15,
+        "description": "Full GovCon capture suite evaluation for up to 3 seats (15 AI actions/day).",
     },
     "growth": {
         "name": "Capture Growth",
         "price_monthly_usd": 1495,
         "seat_limit": 5,
         "ai_enabled": True,
-        "description": "Up to 5 seats · Live SAM/USASpending, .docx/PDF/NDA/TA, Shipley Red-Team AI, Slack/SMTP Alerts.",
+        "ai_daily_limit": 150,
+        "description": "Up to 5 seats · 7-day free trial, then $1,495/mo · Live SAM/CALC+, .docx/PDF/NDA/TA, Shipley Red-Team AI.",
     },
     "enterprise": {
         "name": "Enterprise Command",
         "price_monthly_usd": 2995,
         "seat_limit": 25,
         "ai_enabled": True,
+        "ai_daily_limit": 500,
         "description": "Up to 25 seats · Multi-team RBAC, priority SLA, custom retention, dedicated PostgreSQL ready.",
     },
 }
@@ -64,8 +72,9 @@ def create_checkout_session(
     *,
     success_url: str | None = None,
     cancel_url: str | None = None,
+    include_trial: bool = True,
 ) -> tuple[str | None, str | None]:
-    """Create a Stripe Subscription Checkout Session via Stripe REST API (zero extra SDK deps)."""
+    """Create a Stripe Subscription Checkout Session with optional 7-day auto-billing trial."""
     tier = plan_tier.strip().lower()
     if tier not in {"growth", "enterprise"}:
         return None, f"Unsupported paid plan tier '{plan_tier}'."
@@ -82,11 +91,16 @@ def create_checkout_session(
     ok_url = success_url or f"{base_url}/profile?billing=success&plan={tier}&session_id={{CHECKOUT_SESSION_ID}}"
     no_url = cancel_url or f"{base_url}/profile?billing=canceled"
 
+    existing_sub = db.get_workspace_subscription(workspace_id)
+    already_subscribed_before = bool(str(existing_sub.get("stripe_subscription_id") or "").strip())
+    trial_days = get_trial_days() if (include_trial and not already_subscribed_before) else 0
+
     form_data = {
         "mode": "subscription",
         "success_url": ok_url,
         "cancel_url": no_url,
         "client_reference_id": workspace_id,
+        "payment_method_collection": "always",
         "line_items[0][price]": price_id,
         "line_items[0][quantity]": "1",
         "metadata[workspace_id]": workspace_id,
@@ -94,6 +108,8 @@ def create_checkout_session(
         "subscription_data[metadata][workspace_id]": workspace_id,
         "subscription_data[metadata][plan_tier]": tier,
     }
+    if trial_days > 0:
+        form_data["subscription_data[trial_period_days]"] = str(trial_days)
     if customer_email.strip():
         form_data["customer_email"] = customer_email.strip()
 
@@ -225,6 +241,10 @@ def process_stripe_event(event: dict[str, Any]) -> tuple[bool, str]:
             stripe_subscription_id=str(obj.get("subscription") or ""),
             actor="stripe_webhook",
         )
+        alerts.notify_owner_email(
+            f"[GHB Revenue] Workspace '{ws_id}' activated {plan['name']} (${plan['price_monthly_usd']:,}/mo)",
+            f"Workspace: {ws_id}\nPlan: {plan['name']} (${plan['price_monthly_usd']:,}/mo)\nStripe Customer: {stripe_cust}\nEvent: checkout.session.completed",
+        )
         return True, f"Activated '{tier}' subscription for workspace '{ws_id}'."
 
     if etype in {"customer.subscription.updated", "customer.subscription.created"}:
@@ -263,6 +283,10 @@ def process_stripe_event(event: dict[str, Any]) -> tuple[bool, str]:
             stripe_subscription_id=str(obj.get("id") or ""),
             actor="stripe_webhook",
         )
+        alerts.notify_owner_email(
+            f"[GHB Churn Alert] Workspace '{ws_id}' canceled subscription",
+            f"Workspace: {ws_id}\nStripe Customer: {stripe_cust}\nStatus: canceled (access locked to billing/export only).",
+        )
         return True, f"Marked subscription canceled for workspace '{ws_id}'."
 
     if etype == "invoice.payment_failed":
@@ -275,6 +299,10 @@ def process_stripe_event(event: dict[str, Any]) -> tuple[bool, str]:
             stripe_customer_id=stripe_cust or str(sub.get("stripe_customer_id") or ""),
             stripe_subscription_id=str(sub.get("stripe_subscription_id") or ""),
             actor="stripe_webhook",
+        )
+        alerts.notify_owner_email(
+            f"[GHB Payment Failed] Workspace '{ws_id}' invoice past_due",
+            f"Workspace: {ws_id}\nPlan: {sub['plan_tier']}\nStripe Customer: {stripe_cust}\nStatus: past_due",
         )
         return True, f"Marked subscription past_due for workspace '{ws_id}'."
 
@@ -296,9 +324,9 @@ def get_trial_status(sub: dict[str, Any]) -> dict[str, Any]:
         except ValueError:
             days_left = None
 
-    is_trial = plan_tier == "trial" or status == "trialing"
+    is_trial = (plan_tier == "trial") or (status == "trialing")
     is_paid_active = (plan_tier in {"growth", "enterprise"}) and (status in {"active", "trialing"})
-    is_expired = is_trial and (days_left is not None and days_left < 0)
+    is_expired = (plan_tier == "trial") and (days_left is not None and days_left < 0)
 
     return {
         "plan_tier": plan_tier,
@@ -309,6 +337,39 @@ def get_trial_status(sub: dict[str, Any]) -> dict[str, Any]:
         "days_remaining": max(0, days_left) if days_left is not None else None,
         "period_end": period_end_raw,
     }
+
+
+def is_workspace_access_locked(sub: dict[str, Any], workspace_id: str) -> tuple[bool, str]:
+    """Enforce hard paywall for expired trials, canceled, unpaid, or past-due customer workspaces.
+
+    Always leaves 'default' (founder workspace) and 'demo' (read-only sandbox) unlocked.
+    """
+    ws = (workspace_id or "default").strip().lower()
+    if ws in {"default", "demo"}:
+        return False, ""
+
+    ts = get_trial_status(sub)
+    status = ts["status"]
+    if status in {"canceled", "unpaid"}:
+        return True, "Your subscription has been canceled. Reactivate a plan below to restore capture tools (your data backup remains downloadable)."
+    if status == "past_due":
+        return True, "Your latest invoice payment failed (past_due). Update your card in the Stripe Billing Portal to restore access."
+    if ts["is_expired"] and not ts["is_paid_active"]:
+        return True, f"Your {get_trial_days()}-day Capture Trial has ended. Start a Capture Growth or Enterprise plan below to keep working in this workspace."
+    return False, ""
+
+
+def get_workspace_ai_daily_limit(workspace_id: str) -> int:
+    """Return daily Gemini AI call limit for workspace_id based on active plan tier."""
+    ws = (workspace_id or "default").strip().lower()
+    if ws == "default":
+        return 0  # Unlimited for founder workspace
+    if ws == "demo":
+        return 5
+    sub = db.get_workspace_subscription(ws)
+    tier = str(sub.get("plan_tier") or "trial").strip().lower()
+    plan = PLAN_CATALOG.get(tier, PLAN_CATALOG["trial"])
+    return int(plan.get("ai_daily_limit", 15))
 
 
 def verify_and_sync_checkout_session(session_id: str, workspace_id: str) -> tuple[bool, str]:

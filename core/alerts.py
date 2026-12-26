@@ -204,3 +204,41 @@ def send_smtp_alert(digest: dict[str, Any], workspace_id: str, to_email: str) ->
         metadata={"channel": "smtp", "recipient": to_email.strip(), "urgent_7d": digest["urgent_7d_count"]},
     )
     return True, f"Capture alert digest emailed to {to_email.strip()}."
+
+
+def send_transactional_email(to_email: str, subject: str, body_text: str) -> tuple[bool, str]:
+    """Send a clean transactional email (password reset, owner lead ping, billing alert) via SMTP."""
+    host = os.environ.get("SMTP_HOST", "").strip()
+    port = int(os.environ.get("SMTP_PORT", "587").strip() or "587")
+    user = os.environ.get("SMTP_USER", "").strip()
+    password = os.environ.get("SMTP_PASS", "").strip()
+    sender = os.environ.get("SMTP_FROM", user).strip()
+
+    if not (host and user and password):
+        return False, "SMTP is not configured on this server."
+    if not to_email.strip() or "@" not in to_email:
+        return False, "Invalid recipient email."
+
+    msg = EmailMessage()
+    msg["Subject"] = subject.strip()
+    msg["From"] = sender
+    msg["To"] = to_email.strip()
+    msg.set_content(body_text)
+
+    try:
+        with smtplib.SMTP(host, port, timeout=15) as smtp:
+            smtp.starttls()
+            smtp.login(user, password)
+            smtp.send_message(msg)
+        return True, "Sent"
+    except Exception as exc:
+        return False, f"SMTP error ({type(exc).__name__})"
+
+
+def notify_owner_email(subject: str, body_text: str) -> bool:
+    """Best-effort instant email alert to GHB_OWNER_EMAIL on signups, demo requests, and Stripe revenue events."""
+    owner_email = os.environ.get("GHB_OWNER_EMAIL", "").strip()
+    if not owner_email:
+        return False
+    ok, _ = send_transactional_email(owner_email, subject, body_text)
+    return ok

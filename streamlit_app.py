@@ -232,10 +232,11 @@ with st.sidebar:
     )
     if trial_info["is_trial"] and not is_read_only_demo():
         days_rem = trial_info["days_remaining"]
+        t_days = billing.get_trial_days()
         if trial_info["is_expired"]:
-            st.warning("Your 14-day Capture Trial has ended. Upgrade to keep live capture active.")
+            st.warning(f"Your {t_days}-day Capture Trial has ended. Upgrade to restore capture tools.")
         elif days_rem is not None:
-            st.info(f"14-Day Trial · **{days_rem} day(s) remaining**")
+            st.info(f"{t_days}-Day Trial · **{days_rem} day(s) remaining**")
         if st.button("Upgrade Plan", icon=":material/workspace_premium:", type="primary", width="stretch", key="sidebar_upgrade_btn"):
             st.switch_page("app_pages/company_profile.py")
     if not opps_df.empty:
@@ -279,6 +280,21 @@ elif not auth.can_write_data():
         "You can inspect capture briefs, run offline Red-Team checks, and download watermarked draft exports.",
         title="Reviewer Role (Read-Only)",
     )
+
+# Hard subscription / trial paywall enforcement (keeps Company Profile & Billing accessible for upgrade/backup)
+is_locked, lock_reason = billing.is_workspace_access_locked(sub_info, ws_id)
+if is_locked and current_page.url_path != "profile":
+    st.error(lock_reason, title="Subscription required to continue")
+    with st.container(border=True):
+        st.subheader("Restore full access to Golden Hour Bid", icon=":material/workspace_premium:")
+        st.markdown(
+            f"- **Capture Growth (\\$1,495/mo · 5 seats):** {billing.get_trial_days()}-day free Stripe trial (\\$0 due today, auto-bills monthly unless canceled in 1 click).\n"
+            "- **Enterprise Command (\\$2,995/mo · 25 seats):** Multi-team RBAC, priority SLA, custom retention.\n"
+            "- **Full Data Ownership:** You can still open **Company Profile** to download a complete JSON backup of your workspace."
+        )
+        if st.button("Go to Subscription & Billing", type="primary", icon=":material/payments:", key="paywall_goto_billing"):
+            st.switch_page("app_pages/company_profile.py")
+    st.stop()
 
 st.header(current_page.title, icon=current_page.icon, anchor=False)
 current_page.run()

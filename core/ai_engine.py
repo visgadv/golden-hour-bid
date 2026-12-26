@@ -49,6 +49,27 @@ def get_gemini_config() -> dict[str, str] | None:
     return {"api_key": api_key, "model": model or DEFAULT_GEMINI_MODEL}
 
 
+def _enforce_workspace_ai_quota(feature_name: str = "gemini") -> str | None:
+    """Enforce per-workspace daily Gemini AI usage caps to protect SaaS margins."""
+    try:
+        from core import billing, db
+
+        ws_id = str(st.session_state.get("workspace_id") or "default").strip() or "default"
+        if ws_id == "default":
+            return None
+        limit = billing.get_workspace_ai_daily_limit(ws_id)
+        allowed, used, cap = db.check_and_record_ai_usage(ws_id, feature_name, daily_limit=limit)
+        if not allowed:
+            return (
+                f"Daily AI quota reached ({used}/{cap} calls today on your current plan). "
+                "Upgrade in Company Profile → Subscription & Billing for higher daily AI limits, "
+                "or use Golden Hour Bid's offline deterministic shredder and Shipley scorer."
+            )
+    except Exception:
+        return None
+    return None
+
+
 def _call_gemini_rest(
     *,
     system_prompt: str,
@@ -58,8 +79,13 @@ def _call_gemini_rest(
     temperature: float = 0.25,
     max_output_tokens: int = 1600,
     timeout: int = 45,
+    feature_name: str = "gemini",
 ) -> tuple[str | None, str | None]:
     """Call Gemini generateContent REST API using x-goog-api-key header (never in URL)."""
+    quota_err = _enforce_workspace_ai_quota(feature_name)
+    if quota_err:
+        return None, quota_err
+
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "system_instruction": {"parts": [{"text": system_prompt}]},
