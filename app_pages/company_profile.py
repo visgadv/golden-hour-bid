@@ -542,18 +542,27 @@ with col_ops:
                 st.markdown(f"**{sec_title}**")
                 st.caption(sec_body)
 
-        st.download_button(
-            "Download GovCon Trust & DPA Brief (.md)",
-            data=lambda: compliance_legal.build_trust_and_dpa_markdown(
-                ws_id,
-                str(company.get("company_name", ws_id)),
-                int(sub_legal.get("data_retention_days", 365)),
-            ),
-            file_name=f"ghb_{ws_id}_trust_dpa_brief.md",
-            mime="text/markdown",
-            icon=":material/verified_user:",
-            key=f"dl_trust_brief_{ws_id}",
-        )
+        with st.container(horizontal=True):
+            st.download_button(
+                "Download GovCon Trust & DPA Brief (.md)",
+                data=lambda: compliance_legal.build_trust_and_dpa_markdown(
+                    ws_id,
+                    str(company.get("company_name", ws_id)),
+                    int(sub_legal.get("data_retention_days", 365)),
+                ),
+                file_name=f"ghb_{ws_id}_trust_dpa_brief.md",
+                mime="text/markdown",
+                icon=":material/verified_user:",
+                key=f"dl_trust_brief_{ws_id}",
+            )
+            st.download_button(
+                "Download Full B2B Terms & Disclaimers (.md)",
+                data=lambda: compliance_legal.build_b2b_terms_markdown(),
+                file_name=f"golden_hour_bid_b2b_terms_v{compliance_legal.CURRENT_TERMS_VERSION}.md",
+                mime="text/markdown",
+                icon=":material/gavel:",
+                key=f"dl_b2b_terms_{ws_id}",
+            )
 
         if auth.can_manage_team() and not is_read_only_demo():
             ret_labels = list(compliance_legal.RETENTION_OPTIONS_DAYS.keys())

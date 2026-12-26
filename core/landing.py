@@ -600,12 +600,21 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                     st.session_state.pop("selected_opp_id", None)
                     st.rerun()
 
-        with st.expander("GovCon Security, Data Ownership & Zero-Training AI Guarantee", icon=":material/verified_user:", expanded=False):
+        with st.expander("B2B Terms, Non-CUI Acceptable Use, Liability & Zero-Training AI", icon=":material/verified_user:", expanded=False):
             st.markdown(
                 "- **100% Customer Data Ownership:** Your RFPs, indirect wrap rates, CPARS, and teaming terms stay strictly inside your isolated workspace.\n"
                 "- **Zero Model Training:** Prompts and documents sent to optional AI features are never retained to train foundation models.\n"
-                "- **Tamper-Evident Audit Chain:** Every export, approval, and workspace action is SHA-256 hash-chained and verifiable on demand.\n"
-                "- **Right to Delete:** Workspace Admins can export a full JSON backup or permanently purge all tenant data at any time."
+                "- **Decision-Support & Non-CUI Notice:** Draft `.docx` NDAs, Teaming Agreements, and AI outputs require customer review prior to submission. Standard cloud tier is for non-classified / non-CUI / non-ITAR capture.\n"
+                "- **7-Day Auto-Billing Trial & Cancel Anytime:** First-time Stripe plans include 7 days free ($0 today), auto-renewing monthly unless canceled in 1 click via Stripe Billing Portal.\n"
+                "- **Tamper-Evident Audit Chain & Right to Delete:** SHA-256 hash-chained audit logs, full JSON backup, and Admin one-click workspace purge anytime."
+            )
+            st.download_button(
+                "Download Full B2B Terms & Disclaimers (.md)",
+                data=lambda: compliance_legal.build_b2b_terms_markdown(),
+                file_name=f"golden_hour_bid_b2b_terms_v{compliance_legal.CURRENT_TERMS_VERSION}.md",
+                mime="text/markdown",
+                icon=":material/gavel:",
+                key="landing_dl_b2b_terms",
             )
 
     with left_col:
