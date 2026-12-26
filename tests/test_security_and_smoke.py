@@ -345,15 +345,15 @@ class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
         at = AppTest.from_file(str(GHB_ROOT / "streamlit_app.py"), default_timeout=20).run()
         self.assertFalse(at.exception, str(at.exception))
 
-        at.text_input[0].set_value("ws_alpha")
-        at.text_input[1].set_value("wrong-key")
-        at.button[0].click().run()
+        at.text_input(key="gate_ws_id").set_value("ws_alpha")
+        at.text_input(key="gate_ws_key").set_value("wrong-key")
+        next(b for b in at.button if b.label == "Unlock workspace").click().run()
         self.assertFalse(at.exception, str(at.exception))
         self.assertTrue(any("Invalid Workspace ID" in e.value for e in at.error))
 
-        at.text_input[0].set_value("ws_alpha")
-        at.text_input[1].set_value("alpha-secret")
-        at.button[0].click().run()
+        at.text_input(key="gate_ws_id").set_value("ws_alpha")
+        at.text_input(key="gate_ws_key").set_value("alpha-secret")
+        next(b for b in at.button if b.label == "Unlock workspace").click().run()
         self.assertFalse(at.exception, str(at.exception))
         self.assertEqual(at.session_state["workspace_id"], "ws_alpha")
 
@@ -808,6 +808,120 @@ class GoldenHourBidSecurityAndSmokeTests(unittest.TestCase):
             at.toggle(key="ghb_light_mode_toggle").set_value(True).run()
             self.assertFalse(at.exception, str(at.exception))
             self.assertEqual(at.session_state["ghb_theme_mode"], "light")
+
+    # -----------------------------------------------------------------------
+    # 13. Checkout Return Sync, Trial Countdown & Single-Container Gateway
+    # -----------------------------------------------------------------------
+    def test_checkout_return_sync_trial_status_and_gateway_webhook(self) -> None:
+        import asyncio
+        import hashlib
+        import hmac
+        import json
+        import time
+        from datetime import date, timedelta
+
+        import ghb_server
+        from core import billing, db
+
+        # 1. Trial status helper
+        tomorrow = (date.today() + timedelta(days=5)).isoformat()
+        yesterday = (date.today() - timedelta(days=2)).isoformat()
+        t_active = billing.get_trial_status({"plan_tier": "trial", "status": "trialing", "current_period_end": tomorrow})
+        self.assertTrue(t_active["is_trial"])
+        self.assertFalse(t_active["is_expired"])
+        self.assertGreaterEqual(t_active["days_remaining"], 4)
+
+        t_exp = billing.get_trial_status({"plan_tier": "trial", "status": "trialing", "current_period_end": yesterday})
+        self.assertTrue(t_exp["is_expired"])
+        self.assertEqual(t_exp["days_remaining"], 0)
+
+        t_paid = billing.get_trial_status({"plan_tier": "growth", "status": "active", "current_period_end": tomorrow})
+        self.assertTrue(t_paid["is_paid_active"])
+        self.assertFalse(t_paid["is_trial"])
+
+        # 2. Checkout return verification (strict tenant ownership check!)
+        db.get_workspace_subscription("launch-ws")
+        os.environ["STRIPE_SECRET_KEY"] = "sk_test_mock_123"
+        mock_sess = MagicMock()
+        mock_sess.raise_for_status.return_value = None
+        mock_sess.json.return_value = {
+            "id": "cs_test_999",
+            "status": "complete",
+            "payment_status": "paid",
+            "customer": "cus_launch999",
+            "subscription": "sub_launch999",
+            "metadata": {"workspace_id": "launch-ws", "plan_tier": "growth"},
+        }
+        with patch("core.billing.requests.get", return_value=mock_sess):
+            # Cross-tenant hijack must fail
+            ok_hijack, msg_hijack = billing.verify_and_sync_checkout_session("cs_test_999", "other-ws")
+            self.assertFalse(ok_hijack)
+            self.assertIn("does not belong", msg_hijack)
+
+            # Matching workspace succeeds and upgrades plan immediately
+            ok_sync, _ = billing.verify_and_sync_checkout_session("cs_test_999", "launch-ws")
+            self.assertTrue(ok_sync)
+            sub_now = db.get_workspace_subscription("launch-ws")
+            self.assertEqual(sub_now["plan_tier"], "growth")
+            self.assertEqual(sub_now["status"], "active")
+            self.assertEqual(int(sub_now["seat_limit"]), 5)
+
+        # 3. Single-container gateway /health & /webhooks/stripe
+        health_resp = asyncio.run(ghb_server.health_endpoint(MagicMock()))
+        health_body = json.loads(health_resp.body.decode("utf-8"))
+        self.assertEqual(health_resp.status_code, 200)
+        self.assertEqual(health_body["status"], "ok")
+        self.assertEqual(health_body["db_journal_mode"], "WAL")
+
+        wh_secret = "whsec_gateway_secret_2026"
+        os.environ["STRIPE_WEBHOOK_SECRET"] = wh_secret
+        payload_bytes = json.dumps(
+            {
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "customer": "cus_ent777",
+                        "subscription": "sub_ent777",
+                        "metadata": {"workspace_id": "launch-ws", "plan_tier": "enterprise"},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        ts_now = int(time.time())
+        good_sig = hmac.new(wh_secret.encode("utf-8"), f"{ts_now}.".encode("utf-8") + payload_bytes, hashlib.sha256).hexdigest()
+
+        async def _fake_body() -> bytes:
+            return payload_bytes
+
+        bad_req = MagicMock()
+        bad_req.body = _fake_body
+        bad_req.headers = {"stripe-signature": f"t={ts_now},v1=deadbeef"}
+        bad_resp = asyncio.run(ghb_server.stripe_webhook_endpoint(bad_req))
+        self.assertEqual(bad_resp.status_code, 400)
+
+        good_req = MagicMock()
+        good_req.body = _fake_body
+        good_req.headers = {"stripe-signature": f"t={ts_now},v1={good_sig}"}
+        good_resp = asyncio.run(ghb_server.stripe_webhook_endpoint(good_req))
+        self.assertEqual(good_resp.status_code, 200)
+        sub_ent = db.get_workspace_subscription("launch-ws")
+        self.assertEqual(sub_ent["plan_tier"], "enterprise")
+        self.assertEqual(int(sub_ent["seat_limit"]), 25)
+
+    # -----------------------------------------------------------------------
+    # 14. Public Executive Landing Page & Conversion Gate Smoke Check
+    # -----------------------------------------------------------------------
+    def test_public_landing_page_renders_cleanly_when_gated(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        os.environ["GHB_WORKSPACE_KEYS"] = "default:StrongProdSecret#2026"
+        os.environ["GHB_ALLOW_DEMO_MODE"] = "true"
+        at = AppTest.from_file(str(GHB_ROOT / "streamlit_app.py"), default_timeout=20).run()
+        self.assertFalse(at.exception, str(at.exception))
+        # Verify landing light-mode toggle works without error
+        at.toggle(key="ghb_landing_light_toggle").set_value(True).run()
+        self.assertFalse(at.exception, str(at.exception))
+        self.assertEqual(at.session_state["ghb_theme_mode"], "light")
 
 
 if __name__ == "__main__":

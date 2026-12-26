@@ -7,7 +7,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from core import ai_engine, auth, billing, compliance_legal, db
+from core import ai_engine, auth, billing, compliance_legal, db, landing
 from core.theme import apply_golden_hour_bid_theme, get_active_theme_mode
 from core.ui_helpers import (
     active_workspace_id,
@@ -53,107 +53,28 @@ if "sam_api_key" not in st.session_state:
 # Strict per-workspace authorization gate on EVERY rerun when keys are configured (or fail-closed in prod)
 ws_id = active_workspace_id()
 if not auth.is_workspace_authorized(ws_id):
-    apply_golden_hour_bid_theme(
-        visk_avatar_url=load_visk_avatar_data_uri(workspace_id="default"),
-        visk_note="Perimeter locked • Key required",
-        workspace_id=ws_id,
-    )
-    with st.container(border=True):
-        st.subheader("Workspace access gate", icon=":material/shield:")
-        if auth.is_auth_misconfigured_for_prod():
-            st.error(
-                "Production fail-closed mode is active, but neither `GHB_WORKSPACE_KEYS` nor `GHB_ACCESS_KEY` is configured. "
-                "Set `GHB_WORKSPACE_KEYS=workspace:strong-secret` in your Railway environment variables and redeploy.",
-                title="Access keys required in production",
-            )
-        else:
-            st.caption(
-                "Multi-tenant access protection is active. Sign in with your Workspace Key, your named team Email & Password, "
-                "or create a new isolated workspace."
-            )
-            tab_labels = ["Workspace Key", "Team Email Sign In"]
-            if auth.is_self_serve_signup_enabled():
-                tab_labels.append("Create Workspace (14-Day Trial)")
-            gate_tabs = st.tabs(tab_labels)
-
-            with gate_tabs[0]:
-                with st.form("workspace_auth_gate"):
-                    req_ws = st.text_input("Workspace ID", value=ws_id)
-                    req_key = st.text_input("Workspace access key", type="password", placeholder="Enter matching workspace key...")
-                    if st.form_submit_button("Unlock workspace", type="primary", width="stretch"):
-                        wait_sec = auth.get_lockout_remaining_seconds(req_ws)
-                        if wait_sec > 0:
-                            st.error(
-                                f"Too many failed attempts for `{req_ws.strip() or ws_id}`. Try again in {wait_sec}s.",
-                                title="Temporarily throttled",
-                            )
-                        elif auth.verify_and_authorize_workspace(req_ws, req_key):
-                            st.session_state.pop("selected_opp_id", None)
-                            st.rerun()
-                        else:
-                            wait_after = auth.get_lockout_remaining_seconds(req_ws)
-                            if wait_after > 0:
-                                st.error(
-                                    f"Invalid Workspace ID or access key. Locked out for {wait_after}s.",
-                                    title="Access denied",
-                                )
-                            else:
-                                st.error("Invalid Workspace ID or access key.", title="Access denied")
-
-            with gate_tabs[1]:
-                with st.form("email_user_login_gate"):
-                    login_email = st.text_input("Work email", placeholder="capture.lead@yourcompany.com")
-                    login_pw = st.text_input("Password", type="password", placeholder="Enter your password...")
-                    if st.form_submit_button("Sign in with email", type="primary", width="stretch"):
-                        ok_em, err_em = auth.verify_and_authorize_email(login_email, login_pw)
-                        if ok_em:
-                            st.session_state.pop("selected_opp_id", None)
-                            st.rerun()
-                        else:
-                            st.error(err_em, title="Sign-in failed")
-
-            if len(gate_tabs) > 2:
-                with gate_tabs[2]:
-                    with st.form("self_serve_signup_form"):
-                        sc1, sc2 = st.columns(2)
-                        su_company = sc1.text_input("Company legal name", placeholder="Apex Federal Solutions LLC")
-                        su_slug = sc2.text_input("Workspace ID slug", placeholder="apex-federal")
-                        sc3, sc4 = st.columns(2)
-                        su_name = sc3.text_input("Your full name", placeholder="Jordan Rivera")
-                        su_email = sc4.text_input("Work email", placeholder="jordan@apexfederal.com")
-                        su_pw = st.text_input("Create password (min 10 chars)", type="password")
-                        su_seed = st.checkbox("Pre-load 10 starter GovCon sample bids for instant evaluation", value=True)
-                        su_terms = st.checkbox(
-                            f"I agree to the Golden Hour Bid Terms of Service, Privacy Policy, SLA, and Zero-Training AI Guarantee (v{compliance_legal.CURRENT_TERMS_VERSION})."
-                        )
-                        if st.form_submit_button("Create isolated workspace", type="primary", width="stretch"):
-                            if not su_terms:
-                                st.error("Please accept the Terms, Privacy & Zero-Training AI Guarantee to continue.", title="Agreement required")
-                            else:
-                                try:
-                                    new_user = db.self_serve_signup_workspace(
-                                        su_slug,
-                                        su_company,
-                                        su_email,
-                                        su_name,
-                                        su_pw,
-                                        terms_version=compliance_legal.CURRENT_TERMS_VERSION,
-                                        seed_starter=su_seed,
-                                    )
-                                    auth.authorize_new_signup_session(new_user)
-                                    st.session_state.pop("selected_opp_id", None)
-                                    st.rerun()
-                                except ValueError as exc:
-                                    st.error(str(exc), title="Signup error")
-
-        if db.is_demo_mode_allowed():
-            if st.button("Open Read-Only Demo Sandbox", icon=":material/visibility:", type="secondary"):
-                db.seed_workspace_sample_bids("demo", reset_existing=False)
-                st.session_state.workspace_id = "demo"
-                st.session_state.demo_read_only = True
-                st.session_state.pop("selected_opp_id", None)
-                st.rerun()
+    landing.render_public_landing_and_gate(ws_id)
     st.stop()
+
+# Handle Stripe Checkout return redirect (?billing=success&session_id=cs_... or ?billing=canceled)
+_billing_flag = str(st.query_params.get("billing", "")).strip().lower()
+_billing_sid = str(st.query_params.get("session_id", "")).strip()
+if _billing_flag == "success" and _billing_sid and not is_read_only_demo():
+    if st.session_state.get("_last_verified_checkout_sid") != _billing_sid:
+        ok_sync, msg_sync = billing.verify_and_sync_checkout_session(_billing_sid, ws_id)
+        st.session_state._last_verified_checkout_sid = _billing_sid
+        st.session_state._billing_return_flash = ("success" if ok_sync else "warning", msg_sync)
+        st.query_params.pop("billing", None)
+        st.query_params.pop("session_id", None)
+        st.query_params.pop("plan", None)
+elif _billing_flag == "canceled":
+    st.session_state._billing_return_flash = (
+        "info",
+        "Stripe Checkout was canceled. Your workspace remains active on its current plan.",
+    )
+    st.query_params.pop("billing", None)
+    st.query_params.pop("session_id", None)
+    st.query_params.pop("plan", None)
 
 # Ensure selected workspace has a profile and opportunity selection
 company = cached_company_profile(ws_id)
@@ -298,6 +219,7 @@ with st.sidebar:
     mode_tag = "Read-Only Demo" if is_read_only_demo() else ("Demo Sandbox" if ws_id == "demo" else "Live Workspace")
     sub_info = db.get_workspace_subscription(ws_id)
     plan_meta = billing.PLAN_CATALOG.get(str(sub_info.get("plan_tier", "trial")), billing.PLAN_CATALOG["trial"])
+    trial_info = billing.get_trial_status(sub_info)
     user_email_now = auth.current_user_email()
     user_role_now = auth.current_user_role().replace("_", " ").title()
     user_line = f"User: `{user_email_now}` ({user_role_now})  \n" if user_email_now else f"Role: **{user_role_now}**  \n"
@@ -308,6 +230,14 @@ with st.sidebar:
         f"Plan: **{plan_meta['name']}** (`{sub_info.get('status', 'trialing')}`)  \n"
         f"{company.get('certifications', '')} · {company.get('clearance_level', '')}"
     )
+    if trial_info["is_trial"] and not is_read_only_demo():
+        days_rem = trial_info["days_remaining"]
+        if trial_info["is_expired"]:
+            st.warning("Your 14-day Capture Trial has ended. Upgrade to keep live capture active.")
+        elif days_rem is not None:
+            st.info(f"14-Day Trial · **{days_rem} day(s) remaining**")
+        if st.button("Upgrade Plan", icon=":material/workspace_premium:", type="primary", width="stretch", key="sidebar_upgrade_btn"):
+            st.switch_page("app_pages/company_profile.py")
     if not opps_df.empty:
         active_df = opps_df[opps_df["capture_status"].isin(["Active Capture", "Proposal In Progress"])]
         st.divider()
@@ -326,6 +256,16 @@ with st.sidebar:
         st.session_state.visk_help_history = []
         auth.lock_all_workspaces()
         st.rerun()
+
+_flash = st.session_state.pop("_billing_return_flash", None)
+if _flash:
+    _lvl, _fmsg = _flash
+    if _lvl == "success":
+        st.success(_fmsg, title="Subscription activated")
+    elif _lvl == "warning":
+        st.warning(_fmsg, title="Billing sync notice")
+    else:
+        st.info(_fmsg, title="Stripe Checkout")
 
 if is_read_only_demo():
     st.info(

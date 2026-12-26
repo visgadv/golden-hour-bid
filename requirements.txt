@@ -4,3 +4,6 @@ pypdf>=5.0.0
 reportlab>=4.2.0
 requests>=2.32.0
 pillow>=10.4.0
+starlette>=0.40.0
+uvicorn>=0.30.0
+websockets>=13.0

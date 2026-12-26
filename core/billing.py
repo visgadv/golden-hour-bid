@@ -79,7 +79,7 @@ def create_checkout_session(
         return None, f"Set {env_name} in Railway Variables to link the Stripe recurring Price ID."
 
     base_url = (cfg["public_app_url"] or "http://localhost:8501").rstrip("/")
-    ok_url = success_url or f"{base_url}/profile?billing=success&plan={tier}"
+    ok_url = success_url or f"{base_url}/profile?billing=success&plan={tier}&session_id={{CHECKOUT_SESSION_ID}}"
     no_url = cancel_url or f"{base_url}/profile?billing=canceled"
 
     form_data = {
@@ -279,3 +279,96 @@ def process_stripe_event(event: dict[str, Any]) -> tuple[bool, str]:
         return True, f"Marked subscription past_due for workspace '{ws_id}'."
 
     return True, f"Event '{etype}' acknowledged (no subscription state change)."
+
+
+def get_trial_status(sub: dict[str, Any]) -> dict[str, Any]:
+    """Compute trial countdown and subscription activation metadata from a workspace subscription row."""
+    plan_tier = str(sub.get("plan_tier") or "trial").strip().lower()
+    status = str(sub.get("status") or "trialing").strip().lower()
+    period_end_raw = str(sub.get("current_period_end") or "").strip()
+
+    days_left: int | None = None
+    if period_end_raw:
+        try:
+            end_date = datetime.fromisoformat(period_end_raw[:10]).date()
+            today = datetime.now(timezone.utc).date()
+            days_left = (end_date - today).days
+        except ValueError:
+            days_left = None
+
+    is_trial = plan_tier == "trial" or status == "trialing"
+    is_paid_active = (plan_tier in {"growth", "enterprise"}) and (status in {"active", "trialing"})
+    is_expired = is_trial and (days_left is not None and days_left < 0)
+
+    return {
+        "plan_tier": plan_tier,
+        "status": status,
+        "is_trial": is_trial,
+        "is_paid_active": is_paid_active,
+        "is_expired": is_expired,
+        "days_remaining": max(0, days_left) if days_left is not None else None,
+        "period_end": period_end_raw,
+    }
+
+
+def verify_and_sync_checkout_session(session_id: str, workspace_id: str) -> tuple[bool, str]:
+    """Verify a returned Stripe Checkout Session ID directly against Stripe API and activate the workspace plan.
+
+    Strictly verifies that the session's metadata.workspace_id (or client_reference_id) matches workspace_id
+    so a session from another tenant can never be replayed across workspaces.
+    """
+    clean_sid = (session_id or "").strip()
+    clean_ws = (workspace_id or "").strip()
+    if not clean_sid or not clean_sid.startswith("cs_"):
+        return False, "Invalid Stripe Checkout session ID."
+    if not clean_ws:
+        return False, "Workspace ID is required."
+
+    cfg = get_stripe_config()
+    if not cfg["secret_key"]:
+        return False, "Stripe secret key is not configured on this server."
+
+    try:
+        resp = requests.get(
+            f"{STRIPE_API_BASE}/checkout/sessions/{clean_sid}",
+            auth=(cfg["secret_key"], ""),
+            timeout=20,
+        )
+        resp.raise_for_status()
+        session_obj = resp.json()
+    except requests.RequestException as exc:
+        return False, f"Unable to verify Stripe Checkout session ({type(exc).__name__})."
+
+    meta = session_obj.get("metadata") or {}
+    session_ws = str(meta.get("workspace_id") or session_obj.get("client_reference_id") or "").strip()
+    if session_ws != clean_ws:
+        return False, "Checkout session does not belong to the active workspace."
+
+    payment_status = str(session_obj.get("payment_status") or "").lower()
+    session_status = str(session_obj.get("status") or "").lower()
+    if payment_status not in {"paid", "no_payment_required"} and session_status != "complete":
+        return False, f"Checkout session is not yet completed (status={session_status or 'unknown'})."
+
+    tier = str(meta.get("plan_tier") or "growth").strip().lower()
+    if tier not in {"growth", "enterprise"}:
+        tier = "growth"
+    plan = PLAN_CATALOG[tier]
+
+    db.upsert_workspace_subscription(
+        clean_ws,
+        plan_tier=tier,
+        status="active",
+        seat_limit=int(plan["seat_limit"]),
+        stripe_customer_id=str(session_obj.get("customer") or ""),
+        stripe_subscription_id=str(session_obj.get("subscription") or ""),
+        actor="stripe_checkout_return",
+    )
+    db.log_audit_event(
+        clean_ws,
+        "billing_checkout_verified",
+        "subscription",
+        clean_ws,
+        metadata={"plan_tier": tier, "session_id": clean_sid},
+        actor="stripe_checkout_return",
+    )
+    return True, f"Activated {plan['name']} (${plan['price_monthly_usd']:,}/mo · {plan['seat_limit']} seats) for workspace '{clean_ws}'."
