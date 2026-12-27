@@ -104,13 +104,13 @@ CHAPTERS: list[dict[str, str]] = [
     {
         "id": "ch05",
         "num": "04 · SOVEREIGN TRUST",
-        "title": "Start Your 14-Day Isolated Trial Today",
+        "title": "Start Your 7-Day Isolated Trial Today",
         "subtitle": "Zero-Training AI Guarantee  ·  SHA-256 Audit Chain  ·  $1,495/mo for 5 Seats",
         "narration": (
             "Every workspace is strictly isolated with role-based access control, "
             "a tamper-evident SHA-256 audit chain, and a Zero-Training AI Guarantee. "
             "Replace fifty thousand dollars in fragmented legacy tools starting at fourteen ninety-five a month — "
-            "or launch your isolated fourteen-day free trial right now."
+            "or launch your isolated seven-day free trial right now."
         ),
     },
 ]
@@ -264,7 +264,7 @@ def render_title_card(ch: dict[str, str], out_png: Path, width: int, height: int
         width=max(1, int(2 * sx)),
     )
     footer_txt = (
-        "CAPTURE GROWTH $1,495/MO (5 SEATS)  •  ENTERPRISE $2,995/MO (25 SEATS)  •  14-DAY FREE TRIAL"
+        "CAPTURE GROWTH $1,495/MO (5 SEATS)  •  ENTERPRISE $2,995/MO (25 SEATS)  •  7-DAY FREE TRIAL"
         if is_cta
         else "GOLDEN HOUR BID  •  SOVEREIGN FEDERAL GOVCON CAPTURE & PROPOSAL INTELLIGENCE"
     )
@@ -460,7 +460,7 @@ def capture_single_chapter_scenes(cid: str, width: int, height: int) -> list[Pat
                 page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
                 _wait_streamlit_idle(page, expected_text="Win Federal Contracts", settle_sec=2.8)
                 _scroll_main(page, 0)
-                scenes.append(_snap(page, scenes_dir / "01_storefront_hero.png", "GOLDEN HOUR BID", "Executive GovCon Storefront · Capitol Promenade & Self-Serve 14-Day Trial"))
+                scenes.append(_snap(page, scenes_dir / "01_storefront_hero.png", "GOLDEN HOUR BID", "Executive GovCon Storefront · Capitol Promenade & Self-Serve 7-Day Trial"))
                 _scroll_main(page, 640)
                 time.sleep(0.8)
                 scenes.append(_snap(page, scenes_dir / "02_storefront_pricing.png", "GOLDEN HOUR BID", "6 Sovereign Modules · Transparent $1,495/mo & $2,995/mo Plans (No Lock-In)"))
@@ -537,7 +537,7 @@ def capture_single_chapter_scenes(cid: str, width: int, height: int) -> list[Pat
                     {
                         "num": "LAUNCH YOUR ISOLATED WORKSPACE TODAY",
                         "title": "Golden Hour Bid",
-                        "subtitle": "Start your 14-day free trial (3 seats, 10 starter bids, no credit card required).",
+                        "subtitle": "Start your 7-day free trial ($0 due today, auto-bills monthly or cancel anytime).",
                     },
                     cta_png,
                     width,

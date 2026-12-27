@@ -444,7 +444,7 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                     <img src="{safe_visk}" alt="Visk" />
                     <div>
                         <div class="visk-name">Visk on Watch · Access Gate</div>
-                        <div class="visk-note">Launch your isolated 14-day workspace or unlock an existing team tenant.</div>
+                        <div class="visk-note">Launch your isolated {billing.get_trial_days()}-day workspace or unlock an existing team tenant.</div>
                     </div>
                 </div>
                 """,

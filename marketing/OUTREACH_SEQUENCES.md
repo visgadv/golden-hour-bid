@@ -17,7 +17,7 @@ Target Buyers:
 >
 > We built **Golden Hour Bid** so small primes can go from live SAM.gov/USASpending radar → deterministic RFP shred → Shipley Red-Team grade → editable `.docx` proposal + NDA/Teaming Agreement in one isolated workspace (Zero-Training AI guarantee).
 >
-> Happy to drop you a link to spin up a free 14-day workspace or show you a 5-min live walkthrough using your primary NAICS. Worth a quick look?
+> Happy to drop you a link to spin up a free 7-day workspace or show you a 5-min live walkthrough using your primary NAICS. Worth a quick look?
 
 ---
 
@@ -36,7 +36,7 @@ We built **Golden Hour Bid** to put the entire capture-to-proposal workflow into
 - **FAR 52.219-14 Workshare Hub** with 1-click `.docx` Mutual NDAs & Teaming Agreements
 - **Shipley Red-Team & Section M Grader** + watermarked `.docx`/PDF proposal packages (Zero-Training AI guarantee + SHA-256 audit chain)
 
-Plans start at **$1,495/mo for 5 seats** (no multi-year lock-in), with a **free 14-day isolated trial** pre-loaded so your team can test it immediately.
+Plans start at **$1,495/mo for 5 seats** (no multi-year lock-in), with a **free 7-day isolated trial** pre-loaded so your team can test it immediately.
 
 Open to a 5-minute demo this week where I run a live pull against your primary NAICS?
 
@@ -53,7 +53,7 @@ Hi [First Name],
 
 Quick follow-up—if you have a live RFI or RFP on your desk right now, I’m happy to shred a redacted sample live on a 10-minute call and show you the Section C/L/M compliance matrix, FAR risk flags, and Shipley Red-Team critique it generates.
 
-Or if you'd rather poke around yourself, you can spin up an isolated 14-day workspace here (no credit card): **[Your Domain URL]**
+Or if you'd rather poke around yourself, you can spin up an isolated 7-day workspace here: **[Your Domain URL]**
 
 Worth a quick look before your next bid deadline?
 
@@ -87,7 +87,7 @@ Hi [First Name],
 
 Great speaking with you today! As promised, here is everything you need to test Golden Hour Bid with your team:
 
-1. **Launch your isolated 14-day workspace (3 seats, no card required):** [Your Domain URL]
+1. **Launch your isolated 7-day workspace (3 seats, instant evaluation):** [Your Domain URL]
 2. **Attached:** Our 1-page Executive Overview & GovCon Security / Zero-Training AI Summary
 3. **Fastest 10-minute test:** Upload one recent RFP into **RFP Shredder**, review the Section C/L/M citations, run **Shipley Red-Team Grader** in **Proposal Studio**, and export the `.docx` package.
 

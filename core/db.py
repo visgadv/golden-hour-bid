@@ -2926,7 +2926,7 @@ def self_serve_signup_workspace(
     terms_version: str = "2026.01",
     seed_starter: bool = True,
 ) -> dict[str, Any]:
-    """Self-serve tenant onboarding: creates isolated workspace, Admin user, 14-day Trial subscription, and terms record."""
+    """Self-serve tenant onboarding: creates isolated workspace, Admin user, 7-day Trial subscription, and terms record."""
     import re
 
     slug = re.sub(r"[^a-z0-9_-]", "", workspace_slug.strip().lower())

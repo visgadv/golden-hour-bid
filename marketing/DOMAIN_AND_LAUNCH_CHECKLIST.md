@@ -50,14 +50,14 @@ Because `ghb_server.py` serves both Streamlit and `/webhooks/stripe` on the exac
 
 ## Step 4 — Public Marketing & Demo Toggle
 In **Railway → Variables**, verify:
-- `GHB_ALLOW_SELF_SERVE_SIGNUP` = `true` *(default — lets visitors create their own 14-day trial workspace)*
+- `GHB_ALLOW_SELF_SERVE_SIGNUP` = `true` *(default — lets visitors create their own 7-day trial workspace)*
 - `GHB_ALLOW_DEMO_MODE` = `true` *(recommended for marketing — adds the 1-click Read-Only Demo Sandbox button on the landing page without touching any live tenant data)*
 - `GHB_WORKSPACE_KEYS` = *(keep your admin/legacy keys active so production remains fail-closed)*
 
 ---
 
 ## Step 5 — 2-Minute Pre-Launch Smoke Test
-1. Visit `https://YOUR-DOMAIN` in an Incognito window → confirm the **Executive Hero, Pricing Cards, and Start 14-Day Trial** form load cleanly in both Dark and Light mode.
+1. Visit `https://YOUR-DOMAIN` in an Incognito window → confirm the **Executive Hero, Pricing Cards, and Start 7-Day Trial** form load cleanly in both Dark and Light mode.
 2. Click **Open Interactive Read-Only Demo Sandbox** → confirm Radar, Bid/No-Bid, Shredder, Teaming, and Proposal Studio load smoothly and block writes.
-3. Create a test trial workspace → verify the **14-Day Trial countdown** appears in the sidebar and **Upgrade Plan** opens Checkout cleanly.
+3. Create a test trial workspace → verify the **7-Day Trial countdown** appears in the sidebar and **Upgrade Plan** opens Checkout cleanly.
 4. Visit `https://YOUR-DOMAIN/health` → confirm `"db_journal_mode": "WAL"` and `"stripe_configured": true`.

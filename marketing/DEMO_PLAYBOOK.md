@@ -42,7 +42,7 @@ Use this exact sequence on Zoom/Teams demos with GovCon CEOs, Capture Directors,
 - Show **CPARS past-performance matching** + **Feature-Benefit-Proof win themes**.
 - Run **Shipley Red-Team & Section M Grader** live so they see Strengths, Deficiencies, and Section M score immediately.
 - Highlight the **server-verified Final Ready watermark**, **SHA-256 export digest**, and **Editable `.docx` Proposal Package**.
-- *Close line:* **"Most primes spend $50k–$90k a year stitching together GovWin, Excel, and separate AI seats. Capture Growth is $1,495/month for 5 seats, no multi-year lock-in, and you can launch your own isolated 14-day free workspace right now."**
+- *Close line:* **"Most primes spend $50k–$90k a year stitching together GovWin, Excel, and separate AI seats. Capture Growth is $1,495/month for 5 seats with a 7-day free trial ($0 today, cancel in 1 click anytime), and you can launch your own isolated workspace right now."**
 
 ---
 

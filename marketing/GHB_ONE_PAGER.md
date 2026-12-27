@@ -32,7 +32,7 @@ Small business primes (8(a), SDVOSB, HUBZone, WOSB, and emerging federal integra
 
 | Plan | Price | Seats | Ideal For |
 | :--- | :---: | :---: | :--- |
-| **14-Day Capture Trial** | **$0** | Up to 3 | Immediate live evaluation with 10 pre-loaded sample GovCon bids (no card required) |
+| **7-Day Capture Trial** | **$0** | Up to 3 | Immediate live evaluation with 10 pre-loaded sample GovCon bids (15 AI calls/day) |
 | **Capture Growth** *(Most Popular)* | **$1,495 / mo** | Up to 5 | Small business primes & capture teams bidding $1M–$50M federal contracts |
 | **Enterprise Command** | **$2,995 / mo** | Up to 25 | Multi-team GovCon primes, capture consultancies & fractional BD firms |
 
@@ -50,4 +50,4 @@ Small business primes (8(a), SDVOSB, HUBZone, WOSB, and emerging federal integra
 
 ---
 
-**Start your 14-day isolated workspace today — no credit card required.**
+**Start your 7-day isolated workspace today — or activate Capture Growth with a 7-day Stripe free trial ($0 due today).**
