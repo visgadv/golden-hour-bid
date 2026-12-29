@@ -7,7 +7,7 @@ import secrets
 
 import streamlit as st
 
-from core import ai_engine, alerts, auth, billing, compliance_legal, db, govcon_apis, pg_adapter
+from core import ai_engine, alerts, auth, billing, compliance_legal, db, govcon_apis, outbound, pg_adapter
 from core.rfp_shredder import MAX_PDF_PAGES, MAX_UPLOAD_MB
 from core.scoring import calculate_wrap_multiplier
 from core.ui_helpers import (
@@ -506,13 +506,316 @@ with col_ops:
     if ws_id == "default" and auth.can_manage_team() and not is_read_only_demo():
         with st.container(border=True):
             card_header(
-                "Founder Console — Inbound Demo Leads & Customer Tenants",
-                "Visible strictly inside your `default` founder workspace. Set `GHB_OWNER_EMAIL` + SMTP env vars to also get instant email pings.",
+                "Founder Console — Outbound Engine, Demo Leads & Customer Tenants",
+                "Visible strictly inside your `default` founder workspace. Run daily 100-prime outreach, SAM.gov POC enrichment, and 1-click email/LinkedIn follow-ups.",
                 badge_text="Owner Only",
             )
-            owner_data = db.list_owner_leads_and_tenants()
-            oc1, oc2 = st.tabs(["Inbound Demo Requests", "Active Customer Workspaces"])
-            with oc1:
+            founder_view = st.segmented_control(
+                "Founder Console view",
+                ["Outbound Engine (100 Primes)", "Inbound Demo Requests", "Active Customer Workspaces"],
+                default="Outbound Engine (100 Primes)",
+                selection_mode="single",
+                key="founder_console_view",
+                label_visibility="collapsed",
+            )
+
+            if founder_view == "Outbound Engine (100 Primes)":
+                prospects_df = outbound.load_prospects_df(auto_seed=True)
+                om = outbound.get_outbound_metrics(prospects_df)
+                alert_cfg = alerts.get_alert_channel_status()
+
+                with st.grid(4, gap="medium"):
+                    st.metric("Due follow-ups", str(om["due_followups"]), f"{om['in_sequence']} active in sequence", border=True, height="stretch")
+                    st.metric("Untouched primes", str(om["not_contacted"]), f"of {om['total']} total primes", border=True, height="stretch")
+                    st.metric("Touched today", str(om["touched_today"]), f"SMTP cap {outbound.get_daily_email_cap()}/day", border=True, height="stretch")
+                    st.metric("Replied / booked", str(om["replied_or_booked"]), f"{om['emails_enriched']} emails enriched", border=True, height="stretch")
+
+                # Batch config & automation toolbar
+                cfg1, cfg2, cfg3 = st.columns([2, 2, 1], vertical_alignment="bottom")
+                sender_name = cfg1.text_input("Founder sender name", value="Josh Visga", key="ob_sender_name")
+                default_pub_url = os.environ.get("GHB_PUBLIC_URL", "").strip() or "https://goldenhourbid.com"
+                app_url = cfg2.text_input("Live Golden Hour Bid URL", value=default_pub_url, key="ob_app_url")
+                daily_limit = cfg3.number_input("Daily queue size", min_value=5, max_value=25, value=12, step=1, key="ob_daily_limit")
+
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    sam_key_live = st.session_state.get("sam_api_key", "") or os.environ.get("SAM_API_KEY", "")
+                    if st.button(
+                        "Enrich next 10 from SAM.gov",
+                        icon=":material/person_search:",
+                        type="secondary",
+                        key="ob_enrich_batch_btn",
+                        help="Uses SAM_API_KEY to pull official Government Business POC name, email, website & certifications.",
+                    ):
+                        with st.spinner("Enriching next 10 primes from SAM.gov Entity API..."):
+                            _, _, summary_msg = outbound.enrich_batch_from_sam(prospects_df, sam_key_live, limit=10)
+                        st.info(summary_msg, title="SAM.gov enrichment")
+                        st.rerun()
+
+                    if st.button(
+                        "Sync 100-prime CSV",
+                        icon=":material/sync:",
+                        type="tertiary",
+                        key="ob_reimport_csv_btn",
+                    ):
+                        added = outbound.import_prospects_from_csv()
+                        st.toast(f"Imported {added} new prime(s) from govcon_prospects_100.csv.")
+                        st.rerun()
+
+                    if not prospects_df.empty:
+                        st.download_button(
+                            "Export updated CRM CSV",
+                            data=prospects_df.to_csv(index=False).encode("utf-8"),
+                            file_name="golden_hour_bid_outbound_crm.csv",
+                            mime="text/csv",
+                            icon=":material/download:",
+                            key="ob_export_crm_csv",
+                        )
+
+                queue_df = outbound.get_daily_queue(prospects_df, daily_limit=int(daily_limit))
+                if queue_df.empty:
+                    st.success(
+                        "Today's action queue is clear! Every due follow-up and untouched prime has been worked.",
+                        title="Queue complete",
+                    )
+                else:
+                    q_ids = queue_df["id"].tolist()
+                    q_labels = {
+                        int(r["id"]): (
+                            f"[{r['queue_reason']}] #{int(r['rank'])} {r['company_name']} — "
+                            f"${float(r['total_award_usd'])/1e6:.1f}M ({r['top_agency']} · NAICS {r['primary_naics']})"
+                        )
+                        for _, r in queue_df.iterrows()
+                    }
+                    active_pid = st.selectbox(
+                        f"Today's action queue ({len(queue_df)} primes prioritized)",
+                        options=q_ids,
+                        format_func=lambda pid: q_labels[int(pid)],
+                        key="ob_active_prospect_select",
+                    )
+                    p = queue_df.loc[queue_df["id"] == active_pid].iloc[0].to_dict()
+                    pid = int(p["id"])
+
+                    # Quick external links + single-prospect SAM enrich
+                    with st.container(horizontal=True, vertical_alignment="center"):
+                        if p.get("linkedin_dm_search_url"):
+                            st.link_button(
+                                "Find CEO / BD on LinkedIn",
+                                url=str(p["linkedin_dm_search_url"]),
+                                icon=":material/open_in_new:",
+                                type="primary",
+                            )
+                        if p.get("sam_entity_url"):
+                            st.link_button(
+                                "Open SAM.gov Entity",
+                                url=str(p["sam_entity_url"]),
+                                icon=":material/open_in_new:",
+                                type="secondary",
+                            )
+                        if p.get("company_website"):
+                            web = str(p["company_website"]).strip()
+                            if not web.startswith(("http://", "https://")):
+                                web = f"https://{web}"
+                            st.link_button("Company website", url=web, icon=":material/open_in_new:", type="tertiary")
+                        if st.button("Enrich this UEI", icon=":material/person_search:", type="tertiary", key=f"ob_enrich_one_{pid}"):
+                            ok_e, msg_e = outbound.enrich_prospect_from_sam(pid, str(p["uei"]), sam_key_live)
+                            if ok_e:
+                                st.success(msg_e, title="SAM.gov enriched")
+                                st.rerun()
+                            else:
+                                st.warning(msg_e, title="Enrichment notice")
+
+                    st.caption(
+                        f"UEI: `{p['uei']}` · Status: **{p['outreach_status']}** · Touches: **{int(p['touch_count'])}** · "
+                        f"Recompete: `{p['next_expiration'] or 'TBD'}` · Scope: {str(p['sample_scope'])[:140]}"
+                    )
+
+                    # Inline contact save bar (updates personalized messages immediately)
+                    with st.form(f"ob_contact_form_{pid}"):
+                        cf1, cf2, cf3, cf4 = st.columns([2, 2, 2, 1], vertical_alignment="bottom")
+                        c_name = cf1.text_input("Decision-maker name", value=str(p.get("contact_name") or ""), placeholder="e.g. Jane Doe")
+                        c_title = cf2.text_input("Title", value=str(p.get("contact_title") or ""), placeholder="e.g. VP Business Development")
+                        c_email = cf3.text_input("Email", value=str(p.get("contact_email") or ""), placeholder="jane@company.com")
+                        c_stat = cf4.selectbox(
+                            "Status",
+                            outbound.OUTREACH_STATUSES,
+                            index=outbound.OUTREACH_STATUSES.index(p["outreach_status"]) if p["outreach_status"] in outbound.OUTREACH_STATUSES else 0,
+                        )
+                        c_notes = st.text_input("Outreach notes", value=str(p.get("notes") or ""), placeholder="LinkedIn accepted, asked for NAICS 541519 shred...")
+                        if st.form_submit_button("Save contact & refresh copy", icon=":material/save:", type="secondary"):
+                            outbound.update_prospect_record(
+                                pid,
+                                contact_name=c_name.strip(),
+                                contact_title=c_title.strip(),
+                                contact_email=c_email.strip(),
+                                outreach_status=c_stat,
+                                notes=c_notes.strip(),
+                            )
+                            st.toast("Prospect contact saved.")
+                            st.rerun()
+
+                    msgs = outbound.generate_prospect_messages(
+                        p, sender_name=sender_name.strip() or "Josh Visga", app_url=app_url.strip()
+                    )
+
+                    # Dual-channel cockpit: LinkedIn (left) + Email (right)
+                    ch_li, ch_em = st.columns(2)
+                    with ch_li:
+                        with st.container(border=True):
+                            st.markdown(f"**LinkedIn Invite Note** ({msgs['linkedin_invite_len']}/250 chars · no link)")
+                            st.code(msgs["linkedin_invite"], language="text")
+                            st.markdown("**LinkedIn Follow-Up DM** (after accept)")
+                            st.code(msgs["linkedin_dm"], language="text")
+                            with st.container(horizontal=True):
+                                if st.button(
+                                    "Log LI Invite (+3d)",
+                                    icon=":material/check_circle:",
+                                    type="primary",
+                                    key=f"ob_li_inv_{pid}",
+                                ):
+                                    outbound.update_prospect_record(pid, outreach_status="LI Invite Sent", log_touch=True, followup_days=3)
+                                    st.toast("Logged LinkedIn invite — follow-up scheduled in 3 days.")
+                                    st.rerun()
+                                if st.button(
+                                    "Log DM Sent (+3d)",
+                                    icon=":material/send:",
+                                    type="secondary",
+                                    key=f"ob_li_dm_{pid}",
+                                ):
+                                    outbound.update_prospect_record(pid, outreach_status="DM Sent", log_touch=True, followup_days=3)
+                                    st.toast("Logged LinkedIn DM — follow-up scheduled in 3 days.")
+                                    st.rerun()
+
+                    with ch_em:
+                        with st.container(border=True):
+                            touch_mode = st.segmented_control(
+                                "Email touch",
+                                ["Email 1 (Opener)", "Email 2 (Day-3 Bump)"],
+                                default="Email 1 (Opener)",
+                                selection_mode="single",
+                                key=f"ob_email_mode_{pid}",
+                                label_visibility="collapsed",
+                            )
+                            is_e2 = touch_mode == "Email 2 (Day-3 Bump)"
+                            e_subj = st.text_input(
+                                "Email subject",
+                                value=msgs["email_2_subject"] if is_e2 else msgs["email_1_subject"],
+                                key=f"ob_subj_{pid}_{is_e2}",
+                            )
+                            e_body = st.text_area(
+                                "Email body (plain text)",
+                                value=msgs["email_2_body"] if is_e2 else msgs["email_1_body"],
+                                height=215,
+                                key=f"ob_body_{pid}_{is_e2}",
+                            )
+                            target_email = str(p.get("contact_email") or "").strip()
+                            eml_data = outbound.build_prospect_eml_bytes(target_email, e_subj, e_body)
+
+                            with st.container(horizontal=True):
+                                if st.button(
+                                    "Send via SMTP (+3d)",
+                                    icon=":material/send:",
+                                    type="primary",
+                                    disabled=not (alert_cfg["smtp"] and "@" in target_email),
+                                    help="Requires SMTP_* env vars and a saved prospect email address.",
+                                    key=f"ob_send_smtp_{pid}",
+                                ):
+                                    ok_s, msg_s = outbound.send_prospect_email_smtp(
+                                        pid,
+                                        to_email=target_email,
+                                        subject=e_subj,
+                                        body_text=e_body,
+                                        next_status="Follow-Up Sent" if is_e2 else "Email 1 Sent",
+                                        followup_days=3,
+                                    )
+                                    if ok_s:
+                                        st.success(msg_s, title="Email dispatched")
+                                        st.rerun()
+                                    else:
+                                        st.error(msg_s, title="Email blocked")
+
+                                st.link_button(
+                                    "Open in Mail App",
+                                    url=msgs["mailto_url"],
+                                    icon=":material/mail:",
+                                    type="secondary",
+                                )
+                                st.download_button(
+                                    ".eml Draft",
+                                    data=eml_data,
+                                    file_name=f"ghb_outreach_{p['uei']}.eml",
+                                    mime="message/rfc822",
+                                    icon=":material/download:",
+                                    key=f"ob_dl_eml_{pid}",
+                                )
+
+                            if not alert_cfg["smtp"]:
+                                st.caption("Tip: Set `SMTP_HOST`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM` in Railway Variables to unlock 1-click SMTP dispatch.")
+
+                    # Fast outcome buttons
+                    with st.container(horizontal=True):
+                        if st.button("Mark Replied", icon=":material/check_circle:", type="secondary", key=f"ob_replied_{pid}"):
+                            outbound.update_prospect_record(pid, outreach_status="Replied", log_touch=True)
+                            st.toast("Marked Replied!")
+                            st.rerun()
+                        if st.button("Demo Booked", icon=":material/schedule:", type="primary", key=f"ob_booked_{pid}"):
+                            outbound.update_prospect_record(pid, outreach_status="Demo Booked", log_touch=True)
+                            st.toast("Demo Booked logged!")
+                            st.rerun()
+                        if st.button("Do Not Contact", icon=":material/block:", type="tertiary", key=f"ob_dnc_{pid}"):
+                            outbound.update_prospect_record(pid, outreach_status="Do Not Contact")
+                            st.toast("Suppressed from future outreach.")
+                            st.rerun()
+
+                    with st.expander("Quick Reply & Objection Bank (1-click copy)", expanded=False):
+                        for label_q, tmpl in outbound.REPLY_BANK.items():
+                            st.markdown(f"**{label_q}**")
+                            st.code(
+                                tmpl.format(app_url=app_url.strip() or default_pub_url, naics=p.get("primary_naics") or "541512"),
+                                language="text",
+                            )
+
+                with st.expander(f"View full 100-prime outbound CRM ({len(prospects_df)} rows)", expanded=False):
+                    f_status = st.pills(
+                        "Filter CRM by status",
+                        outbound.OUTREACH_STATUSES,
+                        selection_mode="multi",
+                        key="ob_crm_status_filter",
+                    )
+                    crm_view = prospects_df.copy()
+                    if f_status:
+                        crm_view = crm_view[crm_view["outreach_status"].isin(f_status)]
+                    crm_view["awards_m"] = (crm_view["total_award_usd"] / 1e6).round(1)
+                    st.dataframe(
+                        crm_view[
+                            [
+                                "rank",
+                                "company_name",
+                                "awards_m",
+                                "top_agency",
+                                "primary_naics",
+                                "contact_name",
+                                "contact_email",
+                                "outreach_status",
+                                "next_followup_date",
+                            ]
+                        ],
+                        column_config={
+                            "rank": "#",
+                            "company_name": st.column_config.TextColumn("Company", pinned=True),
+                            "awards_m": st.column_config.NumberColumn("Awards ($M)", format="$%.1fM"),
+                            "top_agency": "Top agency",
+                            "primary_naics": "NAICS",
+                            "contact_name": "Contact",
+                            "contact_email": "Email",
+                            "outreach_status": "Status",
+                            "next_followup_date": "Next follow-up",
+                        },
+                        hide_index=True,
+                        alt="Founder-only outbound CRM tracking all 100 small-business federal GovCon primes",
+                    )
+
+            elif founder_view == "Inbound Demo Requests":
+                owner_data = db.list_owner_leads_and_tenants()
                 if owner_data["demo_leads"]:
                     st.dataframe(
                         owner_data["demo_leads"],
@@ -521,7 +824,8 @@ with col_ops:
                     )
                 else:
                     st.caption("No inbound demo requests logged yet. Submissions from 'Book a 10-Min Live Demo' will appear here automatically.")
-            with oc2:
+            else:
+                owner_data = db.list_owner_leads_and_tenants()
                 if owner_data["tenants"]:
                     st.dataframe(
                         owner_data["tenants"],
