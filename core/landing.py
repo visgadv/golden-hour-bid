@@ -272,6 +272,41 @@ def _inject_landing_css(is_light: bool) -> None:
             border: 2px solid var(--ghi-primary);
             flex-shrink: 0;
         }}
+        .ghb-legal-footer {{
+            margin-top: 1.75rem;
+            padding: 1.15rem 1.3rem;
+            border-radius: 14px;
+            background: {card_bg};
+            border-top: 1.5px solid {border_gold};
+            border-left: 1px solid {border_col};
+            border-right: 1px solid {border_col};
+            border-bottom: 1px solid {border_col};
+            color: {sub_col};
+            font-size: 0.77rem;
+            line-height: 1.52;
+        }}
+        .ghb-legal-footer-top {{
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 0.6rem;
+            padding-bottom: 0.65rem;
+            margin-bottom: 0.65rem;
+            border-bottom: 1px solid {border_col};
+        }}
+        .ghb-legal-brand {{
+            font-family: var(--ghi-font-display);
+            font-weight: 700;
+            font-size: 0.88rem;
+            color: var(--ghi-text);
+        }}
+        .ghb-legal-meta {{
+            font-family: var(--ghi-font-mono);
+            font-size: 0.70rem;
+            letter-spacing: 0.05em;
+            color: {pill_text};
+        }}
         </style>
         """,
         unsafe_allow_html=True,
@@ -749,3 +784,24 @@ def render_public_landing_and_gate(ws_id: str) -> None:
             """,
             unsafe_allow_html=True,
         )
+
+    # 4. Executive Copyright, Non-CUI & Legal Disclaimer Footer
+    legal_entity = html.escape(compliance_legal.PROVIDER_LEGAL_NAME)
+    support_email = html.escape(compliance_legal.SUPPORT_EMAIL)
+    terms_ver = html.escape(compliance_legal.CURRENT_TERMS_VERSION)
+    st.markdown(
+        f"""
+        <footer class="ghb-legal-footer">
+            <div class="ghb-legal-footer-top">
+                <div class="ghb-legal-brand">&copy; 2026 {legal_entity} &middot; Golden Hour Studio. All rights reserved.</div>
+                <div class="ghb-legal-meta">B2B Terms &amp; Privacy v{terms_ver} &middot; Zero-Training AI &middot; Contact: {support_email}</div>
+            </div>
+            <div>
+                <strong>Non-CUI &amp; Acceptable Use Notice:</strong> Standard cloud workspaces are designed for public federal/SLED solicitations and non-classified capture workflows. Do not upload Classified data, Controlled Unclassified Information (CUI/CDI), or ITAR/EAR export-controlled technical data without a dedicated enclave agreement.<br/>
+                <strong>Decision-Support Disclaimer:</strong> Draft NDAs, FAR 52.219-14 Teaming Agreements, compliance matrices, wrap-rate BOE math, and Shipley AI reviews are software decision-support workflows and do not constitute legal advice, DCAA accounting certification, or a guarantee of contract award. Customer&rsquo;s capture, pricing, and legal teams remain responsible for final review prior to submission.<br/>
+                <strong>Independent Platform:</strong> SAM.gov, USASpending.gov, and GSA CALC+ are official U.S. government public data sources; Golden Hour Bid is an independent software platform not affiliated with or endorsed by the U.S. Government.
+            </div>
+        </footer>
+        """,
+        unsafe_allow_html=True,
+    )
