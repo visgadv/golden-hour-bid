@@ -390,20 +390,33 @@ with col_ops:
         if auth.can_manage_team() and not is_read_only_demo():
             stripe_ready = billing.is_stripe_configured()
             t_days = billing.get_trial_days()
-            b_email = auth.current_user_email() or st.text_input(
+            bc1, bc2 = st.columns([2, 1])
+            b_email = auth.current_user_email() or bc1.text_input(
                 "Billing email for Stripe receipt",
                 placeholder="billing@yourcompany.com",
                 key=f"billing_email_{ws_id}",
             )
+            bill_choice = bc2.segmented_control(
+                "Billing interval",
+                ["Monthly", "Annual (Save 2 Mo)"],
+                default="Monthly",
+                selection_mode="single",
+                key=f"billing_interval_{ws_id}",
+            ) or "Monthly"
+            is_annual = bill_choice.startswith("Annual")
+            interval_arg = "year" if is_annual else "month"
+            g_lbl = f"Start {t_days}-Day Trial → Growth ($14,950/yr · Save $2,990)" if is_annual else f"Start {t_days}-Day Trial → Growth ($1,495/mo)"
+            e_lbl = f"Start {t_days}-Day Trial → Enterprise ($29,950/yr · Save $5,990)" if is_annual else f"Start {t_days}-Day Trial → Enterprise ($2,995/mo)"
+
             with st.container(horizontal=True):
-                if st.button(f"Start {t_days}-Day Trial → Growth ($1,495/mo)", type="primary", icon=":material/payments:", key=f"sub_growth_{ws_id}"):
-                    url, err = billing.create_checkout_session(ws_id, "growth", b_email, include_trial=True)
+                if st.button(g_lbl, type="primary", icon=":material/payments:", key=f"sub_growth_{ws_id}"):
+                    url, err = billing.create_checkout_session(ws_id, "growth", b_email, billing_interval=interval_arg, include_trial=True)
                     if err:
                         st.info(err, title="Stripe Checkout configuration")
                     elif url:
                         st.link_button("Continue to Stripe Checkout (Growth)", url, type="primary")
-                if st.button(f"Start {t_days}-Day Trial → Enterprise ($2,995/mo)", type="secondary", icon=":material/workspace_premium:", key=f"sub_ent_{ws_id}"):
-                    url, err = billing.create_checkout_session(ws_id, "enterprise", b_email, include_trial=True)
+                if st.button(e_lbl, type="secondary", icon=":material/workspace_premium:", key=f"sub_ent_{ws_id}"):
+                    url, err = billing.create_checkout_session(ws_id, "enterprise", b_email, billing_interval=interval_arg, include_trial=True)
                     if err:
                         st.info(err, title="Stripe Checkout configuration")
                     elif url:
@@ -416,10 +429,10 @@ with col_ops:
                         st.link_button("Open Stripe Customer Portal", p_url)
             st.caption(
                 f"**Auto-Renewal Disclosure:** First-time subscriptions include a {t_days}-day free trial (\\$0 due today). "
-                "Your selected plan bills automatically each month after the trial ends unless canceled anytime in 1 click via the Stripe Billing Portal."
+                "Your selected plan bills automatically each month or year after the trial ends unless canceled anytime in 1 click via the Stripe Billing Portal."
             )
             if not stripe_ready:
-                st.caption("Configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_GROWTH`, and `STRIPE_PRICE_ENTERPRISE` in Railway Variables to activate live Stripe billing.")
+                st.caption("Configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_GROWTH`, `STRIPE_PRICE_ENTERPRISE` (and optional `STRIPE_PRICE_GROWTH_ANNUAL` / `STRIPE_PRICE_ENTERPRISE_ANNUAL`) in Railway Variables to activate live Stripe billing.")
         else:
             st.caption("Only workspace Admins can manage subscription billing and seat upgrades.")
 

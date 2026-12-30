@@ -25,6 +25,7 @@ PLAN_CATALOG: dict[str, dict[str, Any]] = {
     "trial": {
         "name": "7-Day Capture Trial",
         "price_monthly_usd": 0,
+        "price_annual_usd": 0,
         "seat_limit": 3,
         "ai_enabled": True,
         "ai_daily_limit": 15,
@@ -33,18 +34,20 @@ PLAN_CATALOG: dict[str, dict[str, Any]] = {
     "growth": {
         "name": "Capture Growth",
         "price_monthly_usd": 1495,
+        "price_annual_usd": 14950,
         "seat_limit": 5,
         "ai_enabled": True,
         "ai_daily_limit": 150,
-        "description": "Up to 5 seats · 7-day free trial, then $1,495/mo · Live SAM/CALC+, .docx/PDF/NDA/TA, Shipley Red-Team AI.",
+        "description": "Up to 5 seats · 7-day free trial, then $1,495/mo (or $14,950/yr — 2 months free) · Live SAM/CALC+, .docx/PDF/NDA/TA, Shipley Red-Team AI.",
     },
     "enterprise": {
         "name": "Enterprise Command",
         "price_monthly_usd": 2995,
+        "price_annual_usd": 29950,
         "seat_limit": 25,
         "ai_enabled": True,
         "ai_daily_limit": 500,
-        "description": "Up to 25 seats · Multi-team RBAC, priority SLA, custom retention, dedicated PostgreSQL ready.",
+        "description": "Up to 25 seats · $2,995/mo (or $29,950/yr — 2 months free) · Multi-team RBAC, priority SLA, custom retention, dedicated PostgreSQL ready.",
     },
 }
 
@@ -56,6 +59,8 @@ def get_stripe_config() -> dict[str, str]:
         "webhook_secret": os.environ.get("STRIPE_WEBHOOK_SECRET", "").strip(),
         "price_growth": os.environ.get("STRIPE_PRICE_GROWTH", "").strip(),
         "price_enterprise": os.environ.get("STRIPE_PRICE_ENTERPRISE", "").strip(),
+        "price_growth_annual": os.environ.get("STRIPE_PRICE_GROWTH_ANNUAL", "").strip(),
+        "price_enterprise_annual": os.environ.get("STRIPE_PRICE_ENTERPRISE_ANNUAL", "").strip(),
         "public_app_url": os.environ.get("GHB_PUBLIC_URL", "").strip().rstrip("/"),
     }
 
@@ -70,21 +75,27 @@ def create_checkout_session(
     plan_tier: str,
     customer_email: str,
     *,
+    billing_interval: str = "month",
     success_url: str | None = None,
     cancel_url: str | None = None,
     include_trial: bool = True,
 ) -> tuple[str | None, str | None]:
-    """Create a Stripe Subscription Checkout Session with optional 7-day auto-billing trial."""
+    """Create a Stripe Subscription Checkout Session (Monthly or Annual) with optional 7-day auto-billing trial."""
     tier = plan_tier.strip().lower()
     if tier not in {"growth", "enterprise"}:
         return None, f"Unsupported paid plan tier '{plan_tier}'."
+    interval = "year" if billing_interval.strip().lower() in {"year", "annual", "yearly"} else "month"
 
     cfg = get_stripe_config()
     if not cfg["secret_key"]:
         return None, "Set STRIPE_SECRET_KEY in Railway Variables to enable live Stripe Checkout."
-    price_id = cfg["price_growth"] if tier == "growth" else cfg["price_enterprise"]
-    if not price_id:
+    if interval == "year":
+        price_id = cfg["price_growth_annual"] if tier == "growth" else cfg["price_enterprise_annual"]
+        env_name = "STRIPE_PRICE_GROWTH_ANNUAL" if tier == "growth" else "STRIPE_PRICE_ENTERPRISE_ANNUAL"
+    else:
+        price_id = cfg["price_growth"] if tier == "growth" else cfg["price_enterprise"]
         env_name = "STRIPE_PRICE_GROWTH" if tier == "growth" else "STRIPE_PRICE_ENTERPRISE"
+    if not price_id:
         return None, f"Set {env_name} in Railway Variables to link the Stripe recurring Price ID."
 
     base_url = (cfg["public_app_url"] or "http://localhost:8501").rstrip("/")
@@ -105,8 +116,10 @@ def create_checkout_session(
         "line_items[0][quantity]": "1",
         "metadata[workspace_id]": workspace_id,
         "metadata[plan_tier]": tier,
+        "metadata[billing_interval]": interval,
         "subscription_data[metadata][workspace_id]": workspace_id,
         "subscription_data[metadata][plan_tier]": tier,
+        "subscription_data[metadata][billing_interval]": interval,
     }
     if trial_days > 0:
         form_data["subscription_data[trial_period_days]"] = str(trial_days)
@@ -206,9 +219,9 @@ def verify_stripe_webhook_signature(
 
 def _plan_from_price_id(price_id: str) -> str | None:
     cfg = get_stripe_config()
-    if price_id and price_id == cfg["price_enterprise"]:
+    if price_id and price_id in {cfg["price_enterprise"], cfg["price_enterprise_annual"]}:
         return "enterprise"
-    if price_id and price_id == cfg["price_growth"]:
+    if price_id and price_id in {cfg["price_growth"], cfg["price_growth_annual"]}:
         return "growth"
     return None
 
@@ -432,4 +445,6 @@ def verify_and_sync_checkout_session(session_id: str, workspace_id: str) -> tupl
         metadata={"plan_tier": tier, "session_id": clean_sid},
         actor="stripe_checkout_return",
     )
-    return True, f"Activated {plan['name']} (${plan['price_monthly_usd']:,}/mo · {plan['seat_limit']} seats) for workspace '{clean_ws}'."
+    interval = str(meta.get("billing_interval") or "month").strip().lower()
+    rate_txt = f"${plan['price_annual_usd']:,}/yr" if interval == "year" else f"${plan['price_monthly_usd']:,}/mo"
+    return True, f"Activated {plan['name']} ({rate_txt} · {plan['seat_limit']} seats) for workspace '{clean_ws}'."

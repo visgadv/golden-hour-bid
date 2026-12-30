@@ -691,10 +691,29 @@ def render_public_landing_and_gate(ws_id: str) -> None:
             unsafe_allow_html=True,
         )
 
-        # Transparent Pricing Section
+        # Transparent Pricing Section (Monthly / Annual Toggle — 2 Months Free Annual)
         trial_p: dict[str, Any] = billing.PLAN_CATALOG["trial"]
         growth_p: dict[str, Any] = billing.PLAN_CATALOG["growth"]
         ent_p: dict[str, Any] = billing.PLAN_CATALOG["enterprise"]
+        price_cadence = st.segmented_control(
+            "Pricing billing cadence",
+            ["Monthly", "Annual (Save 2 Months)"],
+            default="Monthly",
+            selection_mode="single",
+            label_visibility="collapsed",
+            key="ghb_landing_price_cadence",
+        ) or "Monthly"
+        show_annual = price_cadence.startswith("Annual")
+        growth_amt_html = (
+            f"${int(growth_p['price_annual_usd']):,} <span>/ year · Save $2,990</span>"
+            if show_annual
+            else f"${int(growth_p['price_monthly_usd']):,} <span>/ month</span>"
+        )
+        ent_amt_html = (
+            f"${int(ent_p['price_annual_usd']):,} <span>/ year · Save $5,990</span>"
+            if show_annual
+            else f"${int(ent_p['price_monthly_usd']):,} <span>/ month</span>"
+        )
         st.markdown(
             f"""
             <div class="ghb-price-grid">
@@ -715,7 +734,7 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                     <div>
                         <div class="ghb-price-tag">Most Popular · Small Business Primes</div>
                         <div class="ghb-price-name">{html.escape(growth_p["name"])}</div>
-                        <div class="ghb-price-amt">${int(growth_p["price_monthly_usd"]):,} <span>/ month</span></div>
+                        <div class="ghb-price-amt">{growth_amt_html}</div>
                         <ul class="ghb-price-list">
                             <li>Up to {int(growth_p["seat_limit"])} seats with RBAC</li>
                             <li>Live SAM.gov &amp; USASpending sync</li>
@@ -729,7 +748,7 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                     <div>
                         <div class="ghb-price-tag">Multi-Team Capture Orgs</div>
                         <div class="ghb-price-name">{html.escape(ent_p["name"])}</div>
-                        <div class="ghb-price-amt">${int(ent_p["price_monthly_usd"]):,} <span>/ month</span></div>
+                        <div class="ghb-price-amt">{ent_amt_html}</div>
                         <ul class="ghb-price-list">
                             <li>Up to {int(ent_p["seat_limit"])} seats across capture teams</li>
                             <li>Custom retention (90–730 days)</li>
