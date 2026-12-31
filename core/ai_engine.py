@@ -11,7 +11,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 MAX_OCR_PDF_BYTES = 15 * 1024 * 1024  # Matches GHB 15 MB upload guardrail
 
 

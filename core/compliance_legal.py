@@ -26,12 +26,13 @@ TRUST_SUMMARY_SECTIONS: dict[str, str] = {
         "customer bid data and enforces strict logical isolation by `workspace_id` on every database query, "
         "export, and asset file."
     ),
-    "2. Zero-Training AI & Prompt Isolation Guarantee": (
+    "2. Zero-Training AI & Prompt Isolation Posture": (
         "Optional Gemini AI features (Proposal Enhancement, Scanned-PDF Vision OCR, Red-Team Critique, and "
-        "Ask Visk Help) execute exclusively via paid API endpoints using header authentication (`x-goog-api-key`). "
-        "Customer prompts and uploaded documents are NEVER used to train foundation models and NEVER combined "
-        "across workspaces. Ask Visk Help has zero database access. Workspaces may opt out of AI completely by "
-        "using deterministic offline shredding, pricing, teaming, and Shipley review workflows."
+        "Ask Visk Help) execute via billed/paid Google Cloud API endpoints using header authentication "
+        "(`x-goog-api-key`), under which Google contractually does not train foundation models on customer prompts. "
+        "Prompts are never combined across workspaces, and Ask Visk Help has zero database access. Core PDF/DOCX "
+        "shredding, BOE math, and Shipley scoring run 100% deterministically offline — workspaces may opt out of "
+        "external AI completely by leaving `GEMINI_API_KEY` unset."
     ),
     "3. Decision-Support & Template Disclaimer (Not Legal or Accounting Advice)": (
         "Golden Hour Bid provides software decision-support workflows and editable starting templates — including "
@@ -41,13 +42,14 @@ TRUST_SUMMARY_SECTIONS: dict[str, str] = {
         "or responsiveness. Customer's Capture Lead, Pricing Manager, and Legal Counsel are solely responsible "
         "for reviewing, verifying, and approving all legal templates, pricing math, and proposal submissions."
     ),
-    "4. Non-CUI, Non-Classified & Non-ITAR Acceptable Use Policy": (
-        "The standard multi-tenant Golden Hour Bid cloud service is designed for publicly available solicitations "
-        "(SAM.gov, USASpending, GSA CALC+) and non-regulated commercial/civilian capture operations. Unless "
-        "Customer executes a dedicated single-tenant enclave Master Subscription Agreement (MSA), Customer agrees "
-        "NOT to upload Classified information, Controlled Unclassified Information (CUI), Covered Defense "
-        "Information (CDI) subject to DFARS 252.204-7012 / CMMC Level 2, or ITAR/EAR export-controlled technical "
-        "data into the standard cloud service."
+    "4. Non-CUI, Non-Classified & Non-ITAR Acceptable Use & Automated Guardrail": (
+        "The standard multi-tenant Golden Hour Bid cloud service is scoped for publicly available solicitations "
+        "(SAM.gov, USASpending, GSA CALC+) and non-regulated commercial/civilian capture operations, and includes "
+        "an automated pre-upload scanner that blocks documents bearing explicit CUI, FOUO, Classified, or ITAR "
+        "markings. Unless Customer executes a dedicated single-tenant enclave Master Subscription Agreement (MSA), "
+        "Customer agrees NOT to upload Classified information, Controlled Unclassified Information (CUI), Covered "
+        "Defense Information (CDI) subject to DFARS 252.204-7012 / CMMC Level 2, or ITAR/EAR export-controlled "
+        "technical data into the standard cloud service."
     ),
     "5. Subscription Billing, 7-Day Trial & Auto-Renewal (ROSCA Disclosure)": (
         "First-time paid subscriptions initiated via Stripe Checkout include a 7-day free trial ($0 due today) "
@@ -66,13 +68,13 @@ TRUST_SUMMARY_SECTIONS: dict[str, str] = {
         "LIABILITY FOR ALL CLAIMS SHALL NOT EXCEED THE SUBSCRIPTION FEES ACTUALLY PAID BY CUSTOMER TO "
         f"{PROVIDER_LEGAL_NAME.upper()} DURING THE THREE (3) MONTHS IMMEDIATELY PRECEDING THE CLAIM."
     ),
-    "7. Security Controls, SLA (99.9% Target) & Right-to-Delete": (
+    "7. Security Controls, Integrity Digests, SLA & Right-to-Delete": (
         "Golden Hour Bid enforces fail-closed production authentication, salted PBKDF2-HMAC-SHA256 password "
         "hashing (260,000 iterations), 4-role RBAC (Admin, Capture Manager, Proposal Writer, Reviewer), "
-        "brute-force throttling, server-verified `Final Ready` watermarking, SHA-256 export digests, and a "
-        "tamper-evident SHA-256 hash-chained audit log. Target availability is 99.9% monthly uptime. Workspace "
-        "Admins configure retention (90–730 days), download complete JSON backups anytime, and may execute an "
-        "immediate self-serve permanent workspace purge."
+        "brute-force throttling, server-verified `Final Ready` watermarking, SHA-256 export integrity digests, "
+        "and a hash-chained workspace audit log (for internal audit verification; not a PKI digital signature). "
+        "Target availability is 99.9% monthly uptime. Workspace Admins configure retention (90–730 days), "
+        "download complete JSON backups anytime, and may execute an immediate self-serve permanent workspace purge."
     ),
 }
 

@@ -140,6 +140,28 @@ M.1 Award Basis: Best Value Tradeoff considering Technical & Cyber Capability (5
 }
 
 
+_RESTRICTED_MARKING_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("CUI banner marking", re.compile(r"\b(?:CONTROLLED\s+UNCLASSIFIED\s+INFORMATION|CUI\s*//)\b", re.IGNORECASE)),
+    ("CUI dissemination control (SP-CTI / EXPT / NOFORN)", re.compile(r"//\s*(?:SP-CTI|SP-EXPT|EXPT|NOFORN|REL\s+TO)\b", re.IGNORECASE)),
+    ("FOUO / Official Use Only marking", re.compile(r"\b(?:FOR\s+OFFICIAL\s+USE\s+ONLY|(?:\b|\()FOUO(?:\b|\)))\b", re.IGNORECASE)),
+    ("Classified marking (SECRET / TOP SECRET)", re.compile(r"\b(?:TOP\s+SECRET\s*//|SECRET\s*//|CONFIDENTIAL\s*//NOFORN|TS\s*//\s*SCI)\b", re.IGNORECASE)),
+    ("Restricted DoD Distribution Statement (B–F)", re.compile(r"\bDISTRIBUTION\s+STATEMENT\s+[B-F]\b", re.IGNORECASE)),
+    ("ITAR / Export-Controlled technical data marking", re.compile(r"\b(?:ITAR\s+CONTROLLED|EXPORT[\s-]CONTROLLED\s+TECHNICAL\s+DATA|WARNING[\s:-]+THIS\s+DOCUMENT\s+CONTAINS\s+TECHNICAL\s+DATA\s+WHOSE\s+EXPORT\s+IS\s+RESTRICTED)\b", re.IGNORECASE)),
+]
+
+
+def detect_restricted_govcon_markings(raw_text: str) -> list[str]:
+    """Fail-closed scanner for explicit CUI, FOUO, Classified, or ITAR markings (allows normal public FAR/DFARS clause text)."""
+    text = str(raw_text or "")
+    if not text.strip():
+        return []
+    hits: list[str] = []
+    for label, pat in _RESTRICTED_MARKING_PATTERNS:
+        if pat.search(text):
+            hits.append(label)
+    return hits
+
+
 def extract_text_from_upload(file_bytes: bytes, filename: str) -> dict[str, Any]:
     """Safely extract text with size/page guardrails and scanned/image-only PDF diagnostics."""
     size_bytes = len(file_bytes)
@@ -174,6 +196,21 @@ def extract_text_from_upload(file_bytes: bytes, filename: str) -> dict[str, Any]
 
     if ext == ".txt":
         decoded = file_bytes.decode("utf-8", errors="ignore")
+        restricted = detect_restricted_govcon_markings(decoded)
+        if restricted:
+            return {
+                "text": "",
+                "error": (
+                    f"Upload blocked by Non-CUI Guardrail: detected {', '.join(restricted)}. "
+                    "Do not upload CUI, FOUO, Classified, or ITAR-marked technical packages into the standard multi-tenant cloud tier."
+                ),
+                "page_count": 0,
+                "text_pages": 0,
+                "empty_pages": [],
+                "is_scanned_warning": False,
+                "truncated_pages": 0,
+                "size_bytes": size_bytes,
+            }
         is_empty = len(decoded.strip()) < 20
         return {
             "text": f"--- PAGE 1 ---\n{decoded}" if decoded.strip() else "",
@@ -245,11 +282,27 @@ def extract_text_from_upload(file_bytes: bytes, filename: str) -> dict[str, Any]
                     "truncated_pages": 0,
                     "size_bytes": size_bytes,
                 }
+            joined_docx = "\n".join(extracted_lines)
+            restricted = detect_restricted_govcon_markings(joined_docx)
+            if restricted:
+                return {
+                    "text": "",
+                    "error": (
+                        f"Upload blocked by Non-CUI Guardrail: detected {', '.join(restricted)}. "
+                        "Do not upload CUI, FOUO, Classified, or ITAR-marked documents into the standard multi-tenant cloud tier."
+                    ),
+                    "page_count": 0,
+                    "text_pages": 0,
+                    "empty_pages": [],
+                    "is_scanned_warning": False,
+                    "truncated_pages": 0,
+                    "size_bytes": size_bytes,
+                }
             chunk_size = 40
             blocks = []
             for p_idx in range(0, len(extracted_lines), chunk_size):
                 p_num = (p_idx // chunk_size) + 1
-                blocks.append(f"--- PAGE {p_num} ---\n" + "\n".join(extracted_lines[p_idx : p_idx + chunk_size]))
+                blocks.append(f"--- SECTION CHUNK {p_num} ---\n" + "\n".join(extracted_lines[p_idx : p_idx + chunk_size]))
             return {
                 "text": "\n".join(blocks),
                 "error": None,
@@ -319,6 +372,21 @@ def extract_text_from_upload(file_bytes: bytes, filename: str) -> dict[str, Any]
         page_blocks.append(f"--- PAGE {page_num} ---\n{txt}")
 
     full_text = "\n".join(page_blocks).strip()
+    restricted = detect_restricted_govcon_markings(full_text)
+    if restricted:
+        return {
+            "text": "",
+            "error": (
+                f"Upload blocked by Non-CUI Guardrail: detected {', '.join(restricted)}. "
+                "Do not upload CUI, FOUO, Classified, or ITAR-marked PDFs into the standard multi-tenant cloud tier."
+            ),
+            "page_count": 0,
+            "text_pages": 0,
+            "empty_pages": [],
+            "is_scanned_warning": False,
+            "truncated_pages": 0,
+            "size_bytes": size_bytes,
+        }
     scanned_ratio = (len(empty_pages) / pages_to_scan) if pages_to_scan > 0 else 1.0
     is_scanned_warning = text_pages == 0 or scanned_ratio >= 0.4
 
@@ -340,6 +408,7 @@ def shred_rfp_text(raw_text: str) -> dict[str, Any]:
 
     current_section = "Section C / PWS"
     current_page = 1
+    loc_prefix = "Page"
     compliance_rows: list[dict[str, str]] = []
     detected_clauses: list[dict[str, str]] = []
     seen_clauses: set[str] = set()
@@ -359,17 +428,20 @@ def shred_rfp_text(raw_text: str) -> dict[str, Any]:
 
     req_counter = 1
     for line_idx, line in enumerate(lines, start=1):
-        page_marker = re.match(r"^---\s*PAGE\s+(\d+)\s*---$", line, re.I)
+        page_marker = re.match(r"^---\s*(PAGE|SECTION CHUNK)\s+(\d+)\s*---$", line, re.I)
         if page_marker:
-            current_page = int(page_marker.group(1))
+            loc_prefix = "Chunk" if page_marker.group(1).upper() == "SECTION CHUNK" else "Page"
+            current_page = int(page_marker.group(2))
             continue
+
+        loc_tag = f"Chunk {current_page} (est.)" if loc_prefix == "Chunk" else f"Page {current_page}"
 
         # Detect FAR / DFARS clauses on this exact page/line for deterministic audit trail
         for clause_code, (title, risk, guidance) in FAR_RISK_LIBRARY.items():
             if clause_code in line and clause_code not in seen_clauses:
                 seen_clauses.add(clause_code)
                 prefix = "DFARS" if clause_code.startswith("252.") else "FAR"
-                citation = f"Page {current_page} · Line {line_idx} · {prefix} {clause_code}"
+                citation = f"{loc_tag} · Line {line_idx} · {prefix} {clause_code}"
                 detected_clauses.append(
                     {
                         "clause": f"{prefix} {clause_code}",
@@ -422,13 +494,13 @@ def shred_rfp_text(raw_text: str) -> dict[str, Any]:
         if id_match:
             req_id = id_match.group(1)
             clean_text = id_match.group(2).strip() or line
-            citation = f"Page {current_page} · Section {req_id}"
+            citation = f"{loc_tag} · Section {req_id}"
         else:
             prefix_letter = {"Section L": "L", "Section M": "M", "Section C / PWS": "C"}.get(current_section, "R")
             req_id = f"{prefix_letter}.REQ-{req_counter:02d}"
             req_counter += 1
             clean_text = line
-            citation = f"Page {current_page} · Line {line_idx} ({current_section})"
+            citation = f"{loc_tag} · Line {line_idx} ({current_section})"
 
         if current_section == "Section L":
             category = "Submission & Formatting"
