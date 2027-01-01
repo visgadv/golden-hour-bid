@@ -36,6 +36,22 @@ st.caption(
     f"{MAX_UPLOAD_MB} MB / {MAX_PDF_PAGES}-page guardrails, scanned-PDF detection, and auditable page/clause citations."
 )
 
+# Studio Flywheel: Automatically surface Golden Hour Shield when DoD / CMMC / DFARS 252.204-7012/7021 is detected
+_opp_blob = f"{opp.get('agency', '')} {opp.get('title', '')} {opp.get('description', '')}".lower()
+if any(k in _opp_blob for k in ("cmmc", "800-171", "252.204-7012", "252.204-7021", "sprs", "department of defense", "army", "navy", "air force", "space force", "dod")):
+    c_sh1, c_sh2 = st.columns([3.2, 1.3], vertical_alignment="center")
+    c_sh1.info(
+        "Defense / DFARS 252.204-7012 / CMMC 2.0 scope detected on this solicitation. Verify your live NIST SP 800-171 SPRS score (-203 to +110) and 32 CFR § 170.21 conditional gate before bid submission.",
+        title="CMMC 2.0 / SPRS Prerequisite Detected",
+    )
+    c_sh2.link_button(
+        "Open Golden Hour Shield",
+        url="https://shield.goldenhourstudios.app",
+        icon=":material/shield:",
+        type="secondary",
+        width="stretch",
+    )
+
 # --- Ingestion & Shredding Panel ---
 with st.container(border=True):
     card_header(
