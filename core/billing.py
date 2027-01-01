@@ -34,20 +34,20 @@ PLAN_CATALOG: dict[str, dict[str, Any]] = {
     "growth": {
         "name": "Capture Growth",
         "price_monthly_usd": 1495,
-        "price_annual_usd": 14950,
+        "price_annual_usd": 16445,
         "seat_limit": 5,
         "ai_enabled": True,
         "ai_daily_limit": 150,
-        "description": "Up to 5 seats · 7-day free trial, then $1,495/mo (or $14,950/yr — 2 months free) · Live SAM/CALC+, .docx/PDF/NDA/TA, Shipley Red-Team AI.",
+        "description": "Up to 5 seats · 7-day free trial, then $1,495/mo (or $16,445/yr — 1 month free) · Live SAM/CALC+, .docx/PDF/NDA/TA, Shipley Red-Team AI.",
     },
     "enterprise": {
         "name": "Enterprise Command",
         "price_monthly_usd": 2995,
-        "price_annual_usd": 29950,
+        "price_annual_usd": 32945,
         "seat_limit": 25,
         "ai_enabled": True,
         "ai_daily_limit": 500,
-        "description": "Up to 25 seats · $2,995/mo (or $29,950/yr — 2 months free) · Multi-team RBAC, priority SLA, custom retention, dedicated PostgreSQL ready.",
+        "description": "Up to 25 seats · $2,995/mo (or $32,945/yr — 1 month free) · Multi-team RBAC, priority SLA, custom retention, dedicated PostgreSQL ready.",
     },
 }
 

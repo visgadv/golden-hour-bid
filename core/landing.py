@@ -691,13 +691,13 @@ def render_public_landing_and_gate(ws_id: str) -> None:
             unsafe_allow_html=True,
         )
 
-        # Transparent Pricing Section (Monthly / Annual Toggle — 2 Months Free Annual)
+        # Transparent Pricing Section (Monthly / Annual Toggle — 1 Month Free Annual)
         trial_p: dict[str, Any] = billing.PLAN_CATALOG["trial"]
         growth_p: dict[str, Any] = billing.PLAN_CATALOG["growth"]
         ent_p: dict[str, Any] = billing.PLAN_CATALOG["enterprise"]
         price_cadence = st.segmented_control(
             "Pricing billing cadence",
-            ["Monthly", "Annual (Save 2 Months)"],
+            ["Monthly", "Annual (Save 1 Month)"],
             default="Monthly",
             selection_mode="single",
             label_visibility="collapsed",
@@ -705,12 +705,12 @@ def render_public_landing_and_gate(ws_id: str) -> None:
         ) or "Monthly"
         show_annual = price_cadence.startswith("Annual")
         growth_amt_html = (
-            f"${int(growth_p['price_annual_usd']):,} <span>/ year · Save $2,990</span>"
+            f"${int(growth_p['price_annual_usd']):,} <span>/ year · Save $1,495</span>"
             if show_annual
             else f"${int(growth_p['price_monthly_usd']):,} <span>/ month</span>"
         )
         ent_amt_html = (
-            f"${int(ent_p['price_annual_usd']):,} <span>/ year · Save $5,990</span>"
+            f"${int(ent_p['price_annual_usd']):,} <span>/ year · Save $2,995</span>"
             if show_annual
             else f"${int(ent_p['price_monthly_usd']):,} <span>/ month</span>"
         )

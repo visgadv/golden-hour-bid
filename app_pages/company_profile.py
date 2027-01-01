@@ -405,8 +405,8 @@ with col_ops:
             ) or "Monthly"
             is_annual = bill_choice.startswith("Annual")
             interval_arg = "year" if is_annual else "month"
-            g_lbl = f"Start {t_days}-Day Trial → Growth ($14,950/yr · Save $2,990)" if is_annual else f"Start {t_days}-Day Trial → Growth ($1,495/mo)"
-            e_lbl = f"Start {t_days}-Day Trial → Enterprise ($29,950/yr · Save $5,990)" if is_annual else f"Start {t_days}-Day Trial → Enterprise ($2,995/mo)"
+            g_lbl = f"Start {t_days}-Day Trial → Growth ($16,445/yr · Save $1,495)" if is_annual else f"Start {t_days}-Day Trial → Growth ($1,495/mo)"
+            e_lbl = f"Start {t_days}-Day Trial → Enterprise ($32,945/yr · Save $2,995)" if is_annual else f"Start {t_days}-Day Trial → Enterprise ($2,995/mo)"
 
             with st.container(horizontal=True):
                 if st.button(g_lbl, type="primary", icon=":material/payments:", key=f"sub_growth_{ws_id}"):
