@@ -41,19 +41,13 @@ def resolve_assets_dir() -> Path:
 
 
 def is_demo_mode_allowed() -> bool:
-    """Demo seed/reset is off by default in production unless GHB_ALLOW_DEMO_MODE=true."""
+    """Read-Only Demo Sandbox is ON by default so buyers can self-serve test before signing up (set GHB_ALLOW_DEMO_MODE=false to disable)."""
     explicit = os.environ.get("GHB_ALLOW_DEMO_MODE", "").strip().lower()
     if explicit in {"1", "true", "yes", "on"}:
         return True
     if explicit in {"0", "false", "no", "off"}:
         return False
-    # Off by default when deployed to Railway or production; enabled locally for dev/preview
-    is_prod = bool(
-        os.environ.get("RAILWAY_ENVIRONMENT")
-        or os.environ.get("RAILWAY_PROJECT_ID")
-        or os.environ.get("GHB_ENV", "").lower() == "production"
-    )
-    return not is_prod
+    return True
 
 
 def get_connection() -> sqlite3.Connection:

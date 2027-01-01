@@ -371,29 +371,45 @@ def render_public_landing_and_gate(ws_id: str) -> None:
         unsafe_allow_html=True,
     )
 
-    # 1b. Executive Demo & Sandbox Action Bar (high-ticket GovCon conversion bar)
+    # 1b. Self-Serve Sandbox-First Action Bar
     booking_url = os.environ.get("GHB_DEMO_BOOKING_URL", "").strip()
     has_booking_url = booking_url.startswith("https://") or booking_url.startswith("http://")
-    cta_c1, cta_c2, cta_c3 = st.columns([1.3, 1.3, 1.4], vertical_alignment="center")
+    cta_c1, cta_c2, cta_c3 = st.columns([1.4, 1.2, 1.4], vertical_alignment="center")
     with cta_c1:
+        if db.is_demo_mode_allowed():
+            if st.button(
+                "Explore Live Demo Sandbox (No Login)",
+                icon=":material/visibility:",
+                type="primary",
+                width="stretch",
+                key="hero_open_demo_btn",
+            ):
+                db.seed_workspace_sample_bids("demo", reset_existing=False)
+                st.session_state.workspace_id = "demo"
+                st.session_state.demo_read_only = True
+                st.session_state.pop("selected_opp_id", None)
+                st.rerun()
+        else:
+            st.caption(f"Launch a free {billing.get_trial_days()}-day isolated workspace on the right.")
+    with cta_c2:
         if has_booking_url:
             st.link_button(
-                "Book a 10-Min Live Demo",
+                "Questions / Setup Help",
                 booking_url,
-                type="primary",
-                icon=":material/calendar_month:",
+                type="secondary",
+                icon=":material/mail:",
                 width="stretch",
             )
         else:
-            with st.popover("Book a 10-Min Live Demo", type="primary", icon=":material/calendar_month:", width="stretch"):
-                st.caption("See Golden Hour Bid run live against your primary NAICS code.")
+            with st.popover("Questions / Custom Setup", type="secondary", icon=":material/mail:", width="stretch"):
+                st.caption("Prefer async answers or enterprise seat setup? Drop a quick note — zero sales call required.")
                 with st.form("landing_demo_request_form", clear_on_submit=True):
                     dr_name = st.text_input("Your name", placeholder="Alex Morgan")
                     dr_email = st.text_input("Work email", placeholder="alex@yourgovcon.com")
                     dr_company = st.text_input("Company name", placeholder="Apex Federal Solutions LLC")
                     dr_naics = st.text_input("Primary NAICS", placeholder="e.g. 541512")
-                    dr_note = st.text_input("Preferred time / target agency", placeholder="Tue/Thu afternoons EST · DHS or VA")
-                    if st.form_submit_button("Request 10-Min Demo", type="primary", width="stretch"):
+                    dr_note = st.text_input("Question or setup need", placeholder="Team seats / billing / custom NAICS")
+                    if st.form_submit_button("Send Question", type="primary", width="stretch"):
                         if not dr_email.strip() or "@" not in dr_email:
                             st.error("Please enter a valid work email.")
                         else:
@@ -411,34 +427,18 @@ def render_public_landing_and_gate(ws_id: str) -> None:
                                 actor="public_landing",
                             )
                             alerts.notify_owner_email(
-                                f"[GHB Demo Lead] {dr_company.strip() or dr_email.strip()} (NAICS {dr_naics.strip() or 'N/A'})",
-                                f"New 10-Min Demo Request on goldenhourbid.com:\n\n"
+                                f"[GHB Inquiry] {dr_company.strip() or dr_email.strip()} (NAICS {dr_naics.strip() or 'N/A'})",
+                                f"New Inquiry on Golden Hour Bid:\n\n"
                                 f"Name: {dr_name.strip()}\n"
                                 f"Email: {dr_email.strip()}\n"
                                 f"Company: {dr_company.strip()}\n"
                                 f"Primary NAICS: {dr_naics.strip()}\n"
                                 f"Notes: {dr_note.strip()}",
                             )
-                            st.success("Demo request received! We'll send your 10-minute calendar invite shortly.")
-    with cta_c2:
-        if db.is_demo_mode_allowed():
-            if st.button(
-                "Explore Live Demo Sandbox",
-                icon=":material/visibility:",
-                type="secondary",
-                width="stretch",
-                key="hero_open_demo_btn",
-            ):
-                db.seed_workspace_sample_bids("demo", reset_existing=False)
-                st.session_state.workspace_id = "demo"
-                st.session_state.demo_read_only = True
-                st.session_state.pop("selected_opp_id", None)
-                st.rerun()
-        else:
-            st.caption(f"Launch a free {billing.get_trial_days()}-day isolated workspace on the right.")
+                            st.success("Got it! We'll reply by email shortly.")
     with cta_c3:
         st.caption(
-            f"**{billing.get_trial_days()}-Day Free Trial · Auto-Bills via Stripe or Cancel Anytime**  \n"
+            f"**Self-Serve {billing.get_trial_days()}-Day Free Trial · Cancel Anytime**  \n"
             "Capture Growth **\\$1,495/mo** · Enterprise **\\$2,995/mo**"
         )
 
